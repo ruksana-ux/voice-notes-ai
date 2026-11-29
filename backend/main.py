@@ -9,11 +9,12 @@ from pydantic import BaseModel
 
 from .database import (
     init_db, save_note, get_all_notes, delete_note, get_note_by_id,
-    get_commitments, get_pending_commitments, update_commitment_status
+    get_commitments, get_pending_commitments, update_commitment_status,
+    save_intelligence_alerts, get_intelligence_alerts, update_alert_status
 )
 from .deepgram_service import transcribe_audio
 from .vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
-from .ai_service import analyze_transcript, ask_cross_meeting_memory
+from .ai_service import analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
 from .config import MAX_AUDIO_SIZE, AUDIO_DIR
 
 
@@ -44,6 +45,7 @@ def home():
             "ChromaDB Semantic Vector Search",
             "Cross-Meeting Memory RAG Q&A",
             "Decisions & Commitments Tracking",
+            "Cross-Meeting Contradiction & Blocker Intelligence",
             "Zero-Orphan Audio Storage"
         ]
     }
@@ -228,12 +230,30 @@ def create_note(note: NoteRequest):
             utterances=note.utterances or []
         )
 
+        # Cross-Meeting Intelligence: detect contradictions, reversals, and recurring blockers
+        detected_alerts = []
+        try:
+            historical_commitments = [c for c in get_commitments() if c.get("note_id") != note_id]
+            detected_alerts = detect_cross_meeting_intelligence(
+                new_note_id=note_id,
+                new_note_title=note.title.strip(),
+                new_transcript=note.transcript.strip(),
+                new_utterances=note.utterances or [],
+                new_commitments=items_to_save,
+                historical_commitments=historical_commitments
+            )
+            if detected_alerts:
+                save_intelligence_alerts(detected_alerts)
+        except Exception:
+            pass
+
         return {
             "message": "Note saved successfully",
             "note_id": note_id,
             "audio_path": audio_path,
             "commitments_count": len(items_to_save),
-            "fulfilled_commitments": fulfilled_ids
+            "fulfilled_commitments": fulfilled_ids,
+            "alerts_count": len(detected_alerts)
         }
 
     except Exception as e:
@@ -347,3 +367,32 @@ def memory_ask(req: MemoryAskRequest):
             status_code=500,
             detail=f"Cross-meeting memory query failed: {str(e)}"
         )
+
+
+# 9. Cross-Meeting Intelligence Alerts (Contradictions, Decision Reversals & Recurring Blockers)
+@app.get("/intelligence/alerts")
+@app.get("/api/intelligence/alerts")
+def list_intelligence_alerts(
+    status: Optional[str] = None,
+    alert_type: Optional[str] = None,
+    note_id: Optional[str] = None
+):
+    return get_intelligence_alerts(status=status, alert_type=alert_type, note_id=note_id)
+
+
+class AlertUpdateRequest(BaseModel):
+    status: Optional[str] = "resolved"
+
+
+@app.patch("/intelligence/alerts/{alert_id}")
+@app.patch("/api/intelligence/alerts/{alert_id}")
+def patch_intelligence_alert(alert_id: str, req: Optional[AlertUpdateRequest] = None):
+    new_status = req.status if req and req.status else "resolved"
+    updated = update_alert_status(alert_id, new_status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Intelligence alert not found.")
+    return {
+        "message": "Intelligence alert updated successfully",
+        "id": alert_id,
+        "status": new_status.lower()
+    }

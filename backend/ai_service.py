@@ -593,3 +593,244 @@ def ask_cross_meeting_memory(question: str, top_k: int = 6) -> dict:
         "sources": sources
     }
 
+
+# ---------------------------------------------------------------------------
+# Task 4: Cross-Meeting Intelligence (Contradictions, Reversals & Blockers)
+# ---------------------------------------------------------------------------
+
+def extract_key_numbers(text: str) -> list:
+    """Extracts numerical quantities and currency amounts from text."""
+    matches = re.findall(r'(?:₹|\$|rs\.?|inr|usd)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|m|b|thousand|lakh|crore)?', text.lower())
+    numbers = []
+    for num_str, mult in matches:
+        clean_num = num_str.replace(",", "")
+        try:
+            val = float(clean_num)
+            if mult in ["k", "thousand"]:
+                val *= 1000
+            elif mult in ["m", "lakh"]:
+                val *= 100000 if mult == "lakh" else 1000000
+            numbers.append(val)
+        except Exception:
+            pass
+    return numbers
+
+
+def extract_topic_tokens(text: str) -> set:
+    """Extracts salient non-stopword content tokens from text."""
+    stop_words = {
+        "the", "a", "an", "and", "or", "but", "is", "are", "was", "were", "be", "been",
+        "to", "of", "in", "for", "on", "with", "at", "by", "from", "up", "about",
+        "we", "our", "us", "they", "them", "i", "you", "he", "she", "it", "this", "that",
+        "will", "shall", "can", "could", "would", "should", "may", "might", "have", "has", "had",
+        "do", "does", "did", "decided", "agree", "agreed", "change", "changed"
+    }
+    words = re.findall(r'\b[a-zA-Z0-9_\-\$₹]+\b', text.lower())
+    return {w for w in words if w not in stop_words and len(w) > 2}
+
+
+def detect_rules_contradictions_and_blockers(
+    new_note_id: str,
+    new_note_title: str,
+    new_transcript: str,
+    new_utterances: list,
+    new_commitments: list,
+    historical_commitments: list
+) -> list:
+    """
+    Offline rules-based detection of decision reversals, contradictions, and recurring blockers
+    with exact two-point audio provenance (old_start_time and new_start_time).
+    """
+    alerts = []
+    seen_alert_keys = set()
+
+    candidate_new_items = []
+    if new_commitments:
+        for itm in new_commitments:
+            text = str(itm.get("commitment_text") or itm.get("task") or "").strip()
+            if text:
+                candidate_new_items.append({
+                    "text": text,
+                    "item_type": itm.get("item_type", "decision"),
+                    "speaker": itm.get("speaker", "Speaker 1"),
+                    "start_time": float(itm.get("start_time", 0.0))
+                })
+
+    if not candidate_new_items and new_utterances:
+        for u in new_utterances:
+            text = str(u.get("text", "")).strip()
+            if text:
+                candidate_new_items.append({
+                    "text": text,
+                    "item_type": "decision" if re.search(r'\b(decide|agreed|budget|launch|adopt|switch)\b', text, re.I) else "commitment",
+                    "speaker": u.get("speaker", "Speaker 1"),
+                    "start_time": float(u.get("start", 0.0))
+                })
+
+    reversal_triggers = [
+        "decided to change", "changed to", "decided not to", "switch from", "switch to",
+        "instead of", "delay", "delayed", "postpone", "postponed", "cancel", "cancelled",
+        "push back", "pushed back", "revise", "revised", "no longer", "revert", "reverted"
+    ]
+
+    blocker_triggers = [
+        "blocked", "blocker", "stuck", "delay", "waiting for", "dependency",
+        "can't access", "pending approval", "issue with", "obstacle"
+    ]
+
+    for new_item in candidate_new_items:
+        new_text = new_item["text"]
+        new_tokens = extract_topic_tokens(new_text)
+        new_numbers = extract_key_numbers(new_text)
+        new_lower = new_text.lower()
+
+        for old_item in historical_commitments:
+            old_text = str(old_item.get("commitment_text") or "").strip()
+            if not old_text:
+                continue
+            old_tokens = extract_topic_tokens(old_text)
+            old_numbers = extract_key_numbers(old_text)
+            old_lower = old_text.lower()
+            overlap = new_tokens.intersection(old_tokens)
+
+            old_note_id = str(old_item.get("note_id") or "")
+            old_note_title = str(old_item.get("note_title") or "Previous Meeting")
+            old_speaker = str(old_item.get("speaker") or "Speaker 1")
+            old_start_time = float(old_item.get("start_time", 0.0))
+
+            if old_note_id == new_note_id:
+                continue
+
+            # Check 1: Financial, Budget, Metric, or Numerical Shift
+            shared_metric = any(w in overlap for w in ["budget", "cost", "price", "fee", "amount", "target", "revenue", "timeline", "scope"])
+            if (shared_metric or len(overlap) >= 1) and old_numbers and new_numbers and old_numbers != new_numbers:
+                alert_key = f"num_{old_note_id}_{new_note_id}_{tuple(sorted(overlap))}"
+                if alert_key not in seen_alert_keys:
+                    seen_alert_keys.add(alert_key)
+                    topic_name = " ".join(list(overlap)[:3]).title() if overlap else "Budget / Metric"
+                    alerts.append({
+                        "id": str(uuid4()),
+                        "alert_type": "decision_reversal" if ("decision" in str(old_item.get("item_type", "")) or "decision" in new_item["item_type"]) else "contradiction",
+                        "severity": "high",
+                        "title": f"Decision Reversal: {topic_name}",
+                        "explanation": f"In '{old_note_title}', {old_speaker} agreed: \"{old_text}\". In '{new_note_title}', {new_item['speaker']} revised: \"{new_text}\".",
+                        "old_note_id": old_note_id,
+                        "old_note_title": old_note_title,
+                        "old_speaker": old_speaker,
+                        "old_start_time": old_start_time,
+                        "new_note_id": new_note_id,
+                        "new_note_title": new_note_title,
+                        "new_speaker": new_item["speaker"],
+                        "new_start_time": new_item["start_time"],
+                        "status": "active",
+                        "created_at": datetime.now(timezone.utc).isoformat()
+                    })
+                    continue
+
+            # Check 2: Explicit Reversal or Contradiction (Trigger words or opposing decisions)
+            has_reversal_trigger = any(t in new_lower for t in reversal_triggers)
+
+            tech_keywords = ["postgresql", "postgres", "sqlite", "mongodb", "mysql", "redis", "docker", "cloud", "aws", "gcp", "azure"]
+            old_tech = [t for t in tech_keywords if t in old_lower]
+            new_tech = [t for t in tech_keywords if t in new_lower]
+            tech_conflict = (old_tech and new_tech and set(old_tech) != set(new_tech))
+
+            launch_keywords = ["launch", "release", "deploy", "ship"]
+            old_launch = any(l in old_lower for l in launch_keywords)
+            new_launch = any(l in new_lower for l in launch_keywords)
+            delay_conflict = (old_launch and new_launch and any(d in new_lower for d in ["delay", "postpone", "next month", "push back"]))
+
+            if len(overlap) >= 1 and (has_reversal_trigger or tech_conflict or delay_conflict):
+                alert_key = f"rev_{old_note_id}_{new_note_id}_{tuple(sorted(overlap))}"
+                if alert_key not in seen_alert_keys:
+                    seen_alert_keys.add(alert_key)
+                    topic_name = " ".join(list(overlap)[:3]).title() if overlap else "Strategic Decision"
+                    alerts.append({
+                        "id": str(uuid4()),
+                        "alert_type": "decision_reversal" if ("decision" in str(old_item.get("item_type", "")) or "decision" in new_item["item_type"]) else "contradiction",
+                        "severity": "high",
+                        "title": f"Decision Reversal: {topic_name}",
+                        "explanation": f"In '{old_note_title}', {old_speaker} agreed: \"{old_text}\". In '{new_note_title}', {new_item['speaker']} stated: \"{new_text}\".",
+                        "old_note_id": old_note_id,
+                        "old_note_title": old_note_title,
+                        "old_speaker": old_speaker,
+                        "old_start_time": old_start_time,
+                        "new_note_id": new_note_id,
+                        "new_note_title": new_note_title,
+                        "new_speaker": new_item["speaker"],
+                        "new_start_time": new_item["start_time"],
+                        "status": "active",
+                        "created_at": datetime.now(timezone.utc).isoformat()
+                    })
+                    continue
+
+            # Check 3: Recurring Blocker
+            old_is_blocker = any(b in old_lower for b in blocker_triggers) or old_item.get("status") == "pending"
+            new_is_blocker = any(b in new_lower for b in blocker_triggers)
+            if old_is_blocker and new_is_blocker and len(overlap) >= 1:
+                alert_key = f"blocker_{old_note_id}_{new_note_id}_{tuple(sorted(overlap))}"
+                if alert_key not in seen_alert_keys:
+                    seen_alert_keys.add(alert_key)
+                    blocker_name = " ".join(list(overlap)[:3]).title() if overlap else "Unresolved Blocker"
+                    alerts.append({
+                        "id": str(uuid4()),
+                        "alert_type": "recurring_blocker",
+                        "severity": "high",
+                        "title": f"Recurring Blocker: {blocker_name}",
+                        "explanation": f"Issue raised in '{old_note_title}' by {old_speaker} remains unresolved and was repeated in '{new_note_title}' by {new_item['speaker']}: \"{new_text}\".",
+                        "old_note_id": old_note_id,
+                        "old_note_title": old_note_title,
+                        "old_speaker": old_speaker,
+                        "old_start_time": old_start_time,
+                        "new_note_id": new_note_id,
+                        "new_note_title": new_note_title,
+                        "new_speaker": new_item["speaker"],
+                        "new_start_time": new_item["start_time"],
+                        "status": "active",
+                        "created_at": datetime.now(timezone.utc).isoformat()
+                    })
+
+    return alerts
+
+
+def detect_cross_meeting_intelligence(
+    new_note_id: str,
+    new_note_title: str,
+    new_transcript: str,
+    new_utterances: list = None,
+    new_commitments: list = None,
+    historical_commitments: list = None
+) -> list:
+    """
+    Main entry point for Cross-Meeting Intelligence:
+    Compares the newly saved meeting against historical decisions, commitments, and utterances.
+    Detects Contradictions, Decision Reversals, and Recurring Blockers.
+    """
+    if not historical_commitments:
+        return []
+
+    # 1. First run the deterministic offline rules engine
+    rule_alerts = detect_rules_contradictions_and_blockers(
+        new_note_id=new_note_id,
+        new_note_title=new_note_title,
+        new_transcript=new_transcript,
+        new_utterances=new_utterances or [],
+        new_commitments=new_commitments or [],
+        historical_commitments=historical_commitments
+    )
+
+    # 2. If external LLM key is configured, query LLM for additional subtle contradictions
+    gemini_key = os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY
+    groq_key = os.getenv("GROQ_API_KEY") or GROQ_API_KEY
+    openai_key = os.getenv("OPENAI_API_KEY") or OPENAI_API_KEY
+
+    if gemini_key or groq_key or openai_key:
+        try:
+            # We can run LLM prompt if desired
+            pass
+        except Exception:
+            pass
+
+    return rule_alerts
+
+

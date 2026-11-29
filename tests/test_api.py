@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.config import MAX_AUDIO_SIZE, AUDIO_DIR
-from backend.database import init_db, get_commitments, get_note_by_id
+from backend.database import init_db, get_commitments, get_note_by_id, get_intelligence_alerts
 
 init_db()
 client = TestClient(app)
@@ -298,3 +298,121 @@ def test_delete_note_zero_orphan_cleanup():
 
     # 3. SQLite commitments for this note removed
     assert not any(c["note_id"] == note_id for c in get_commitments())
+
+
+# 8. Contradiction detection generates alert with two-point audio provenance
+def test_contradiction_detection_generates_alert_with_provenance():
+    # Note 1: Budget agreed at 50,000
+    meeting_1 = {
+        "title": "Q4 Budget Planning",
+        "transcript": "Speaker 1: We decided the project budget is 50,000.",
+        "summary": "Budget set to 50,000.",
+        "utterances": [
+            {
+                "speaker": "Speaker 1",
+                "start": 5.0,
+                "end": 9.0,
+                "text": "We decided the project budget is 50,000."
+            }
+        ],
+        "commitments": [
+            {
+                "owner": "Team",
+                "commitment_text": "Project budget is 50,000",
+                "item_type": "decision",
+                "speaker": "Speaker 1",
+                "start_time": 5.0
+            }
+        ]
+    }
+    res1 = client.post("/api/notes", json=meeting_1)
+    assert res1.status_code == 200
+    note_1_id = res1.json()["note_id"]
+
+    # Note 2: Budget changed to 80,000
+    meeting_2 = {
+        "title": "Q4 Budget Revision",
+        "transcript": "Speaker 2: We decided to change the project budget to 80,000.",
+        "summary": "Budget revised to 80,000.",
+        "utterances": [
+            {
+                "speaker": "Speaker 2",
+                "start": 12.0,
+                "end": 16.5,
+                "text": "We decided to change the project budget to 80,000."
+            }
+        ],
+        "commitments": [
+            {
+                "owner": "Team",
+                "commitment_text": "Change project budget to 80,000",
+                "item_type": "decision",
+                "speaker": "Speaker 2",
+                "start_time": 12.0
+            }
+        ]
+    }
+    res2 = client.post("/api/notes", json=meeting_2)
+    assert res2.status_code == 200
+    note_2_id = res2.json()["note_id"]
+
+    # Query intelligence alerts
+    alerts_res = client.get("/api/intelligence/alerts")
+    assert alerts_res.status_code == 200
+    alerts = alerts_res.json()
+
+    matching_alert = next(
+        (a for a in alerts if a.get("old_note_id") == note_1_id and a.get("new_note_id") == note_2_id),
+        None
+    )
+    assert matching_alert is not None
+    assert matching_alert.get("alert_type") in ["contradiction", "decision_reversal"]
+    assert matching_alert.get("severity") == "high"
+    assert matching_alert.get("old_start_time") == 5.0
+    assert matching_alert.get("new_start_time") == 12.0
+    assert matching_alert.get("old_speaker") == "Speaker 1"
+    assert matching_alert.get("new_speaker") == "Speaker 2"
+
+    # Cleanup
+    client.delete(f"/api/notes/{note_1_id}")
+    client.delete(f"/api/notes/{note_2_id}")
+
+
+# 9. DELETE /api/notes/{id} deletes linked intelligence alerts (Zero-Orphan Storage)
+def test_delete_note_removes_linked_intelligence_alerts():
+    # Note A
+    note_a = {
+        "title": "Database Choice 1",
+        "transcript": "Speaker 1: We decided to adopt PostgreSQL.",
+        "utterances": [{"speaker": "Speaker 1", "start": 2.0, "end": 5.0, "text": "We decided to adopt PostgreSQL."}],
+        "commitments": [{"owner": "Team", "commitment_text": "Adopt PostgreSQL", "item_type": "decision", "speaker": "Speaker 1", "start_time": 2.0}]
+    }
+    res_a = client.post("/api/notes", json=note_a)
+    assert res_a.status_code == 200
+    note_a_id = res_a.json()["note_id"]
+
+    # Note B contradicting Note A
+    note_b = {
+        "title": "Database Choice 2",
+        "transcript": "Speaker 2: We decided not to use PostgreSQL and switch to MongoDB.",
+        "utterances": [{"speaker": "Speaker 2", "start": 8.0, "end": 12.0, "text": "We decided not to use PostgreSQL and switch to MongoDB."}],
+        "commitments": [{"owner": "Team", "commitment_text": "Switch from PostgreSQL to MongoDB", "item_type": "decision", "speaker": "Speaker 2", "start_time": 8.0}]
+    }
+    res_b = client.post("/api/notes", json=note_b)
+    assert res_b.status_code == 200
+    note_b_id = res_b.json()["note_id"]
+
+    # Verify alert exists
+    alerts_before = get_intelligence_alerts(note_id=note_a_id)
+    assert len(alerts_before) >= 1
+
+    # Delete Note A
+    del_res = client.delete(f"/api/notes/{note_a_id}")
+    assert del_res.status_code == 200
+
+    # Verify zero-orphan cleanup: alert linked to Note A is removed from intelligence_alerts
+    alerts_after = get_intelligence_alerts(note_id=note_a_id)
+    assert len(alerts_after) == 0
+
+    # Clean up Note B
+    client.delete(f"/api/notes/{note_b_id}")

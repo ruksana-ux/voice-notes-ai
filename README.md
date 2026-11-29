@@ -5,6 +5,7 @@
 
 **A full-stack, AI-powered voice assistant featuring sub-second Deepgram Nova-3 transcription, automatic LLM action-item and summary extraction, and semantic vector search via ChromaDB.**
 
+[![CI](https://github.com/ruksana-ux/voice-notes-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ruksana-ux/voice-notes-ai/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com)
 [![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io)
@@ -13,7 +14,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=for-the-badge)](LICENSE)
 [![DOI](https://zenodo.org/badge/1465694084.svg)](https://doi.org/10.5281/zenodo.24442640)
 
-[**🌐 Live Demo**](https://streamlit.app) • [**📖 Architecture**](#-system-architecture) • [**⚡ Features**](#-key-features) • [**🚀 Quickstart**](#-quickstart)
+[**🌐 Live Demo**](https://voice-notes-ai-yybdqgn5dyzdnjinqlmxhs.streamlit.app/) • [**📖 Architecture**](#-system-architecture) • [**⚡ Features**](#-key-features) • [**🚀 Quickstart**](#-quickstart)
 
 </div>
 
@@ -37,11 +38,12 @@
 
 ## ⚡ Key Features
 
-- 🎙️ **Multi-Source Audio Ingestion**: Record audio directly in-browser using `streamlit-mic-recorder` or upload pre-recorded memos (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`).
-- ⚡ **Deepgram Nova-3 Speech Intelligence**: Sub-second speech recognition with automatic punctuation, casing, and audio formatting.
-- 📋 **Flagship: AI Action-Item & Task Extractor**: Automatically parses voice recordings into **executive summaries** and **actionable to-do checkboxes** using LLM intelligence (Gemini / Groq / OpenAI with smart NLP fallback).
-- 🧠 **Semantic Vector Search (ChromaDB)**: Search notes by *intent and meaning* rather than exact keyword matches (e.g. searching *"dinner plans"* retrieves *"remember to pick up pasta and tomato sauce"*).
-- 🗑️ **Two-Tier Delete & Discard Safety**: Discard bad recordings before saving, or delete indexed notes from both SQLite and ChromaDB vector space with one click.
+- 👥 **Speaker Diarization & Timestamp Traceability**: Identifies multiple speakers (`Speaker 1`, `Speaker 2`) with sub-second precision; every extracted decision, commitment, and transcript utterance links to clickable audio timestamps (`▶ 00:12 • Speaker 1`) that seek directly into the audio player.
+- 🧠 **Cross-Meeting Conversational RAG Memory**: Ask natural-language questions across your entire library of recorded meetings with grounded AI answers and inline timestamp citations (e.g., `[Meeting Title @ 00:42 • Speaker 1]`).
+- 📋 **Decision & Commitment Tracking**: Accurately distinguishes strategic decisions from assigned action items with owner tagging, deadline normalization (e.g. "by Friday", "tomorrow"), and automatic fulfillment detection in subsequent meetings.
+- 🚨 **Cross-Meeting Contradiction & Blocker Intelligence**: Detects decision reversals, conflicting commitments (e.g. budget, tech stack, or timeline shifts), and recurring unresolved blockers across meetings with two-point side-by-side audio provenance verification.
+- 📦 **100MB Audio Limit & Zero-Orphan Storage**: Accommodates 30–60+ minute meetings with a 180s processing timeout; discarding audio or deleting a note cleanly purges SQLite records, commitments, intelligence alerts, ChromaDB vectors, and physical audio files without leaving orphan files.
+- 🗑️ **Two-Tier Delete & Discard Safety**: Discard bad recordings before saving, or delete indexed notes from SQLite, ChromaDB, and physical disk with one click.
 - 📥 **Formatted Exports**: Export notes, summaries, and action checklists into structured `.txt` files anytime.
 
 ---
@@ -52,32 +54,39 @@
 flowchart TD
     subgraph Client ["Frontend (Streamlit Studio)"]
         UI["Modern Glassmorphic UI"]
-        Mic["In-Browser Mic & File Upload"]
-        SearchUI["Semantic Search Bar"]
-        TaskUI["Interactive Action Item Checklists"]
+        Mic["In-Browser Mic & File Upload (Up to 100MB)"]
+        CommUI["Commitments & Decisions Tracker"]
+        IntelUI["Cross-Meeting Intelligence & Contradiction Dashboard"]
+        RAGUI["Conversational RAG Memory & Semantic Search"]
     end
 
-    subgraph API ["Backend (FastAPI v2.0)"]
+    subgraph API ["Backend (FastAPI v3.0)"]
         Router["FastAPI REST Router"]
-        AudioVal["MIME & Payload Validator"]
-        STT["Deepgram Nova-3 Engine"]
-        AIEngine["AI Action-Item Extractor"]
+        AudioVal["MIME & 100MB Payload Validator"]
+        STT["Deepgram Nova-3 Diarization Engine"]
+        AIEngine["AI Decision & Commitment Extractor"]
+        IntelEngine["Cross-Meeting Contradiction & Blocker Engine"]
+        RAGEngine["Cross-Meeting Memory Synthesizer"]
     end
 
-    subgraph Storage ["Persistent Storage"]
-        SQLite[("SQLite Database\n(voice_notes.db)")]
-        Chroma[("ChromaDB Vector Store\n(all-MiniLM-L6-v2)")]
+    subgraph Storage ["Persistent & Zero-Orphan Storage"]
+        SQLite[("SQLite Database\n(notes, commitments, intelligence_alerts)")]
+        Chroma[("ChromaDB Vector Store\n(Utterance Chunks & Full Notes)")]
+        AudioDisk[("Audio Disk Store\n(data/audio/<uuid>.<ext>)")]
     end
 
-    Mic -->|"1. Audio Bytes (WAV/MP3)"| AudioVal
-    AudioVal -->|"2. REST Ingest"| STT
-    STT -->|"3. Raw Transcript"| AIEngine
-    AIEngine -->|"4. Summary + Tasks"| Router
-    Router -->|"5. Save Record"| SQLite
-    Router -->|"6. Upsert Embeddings"| Chroma
-    SearchUI -->|"7. Vector Query"| Chroma
-    Chroma -->|"8. Ranked Matches"| SearchUI
-    Router -->|"9. Structured Response"| UI
+    Mic -->|"1. Audio Bytes (WAV/MP3/M4A)"| AudioVal
+    AudioVal -->|"2. Transcribe & Diarize"| STT
+    STT -->|"3. Timestamped Utterances"| AIEngine
+    AIEngine -->|"4. Decisions & Commitments"| Router
+    Router -->|"5. Save Note & Physical Audio"| SQLite & AudioDisk
+    Router -->|"6. Utterance Vector Indexing"| Chroma
+    Router -->|"7. Compare Prior Meetings"| IntelEngine
+    IntelEngine -->|"8. Contradictions & Blockers"| SQLite
+    RAGUI -->|"9. Utterance Query"| Chroma
+    Chroma -->|"10. Retrieved Chunks"| RAGEngine
+    RAGEngine -->|"11. Grounded Answer with Citations"| RAGUI
+    SQLite -->|"12. Provenance & Alerts"| IntelUI & CommUI
 ```
 
 ---

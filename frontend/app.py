@@ -62,11 +62,12 @@ except Exception:
 try:
     from backend.database import (
         init_db, save_note, get_all_notes, delete_note, get_note_by_id,
-        get_commitments, get_pending_commitments, update_commitment_status
+        get_commitments, get_pending_commitments, update_commitment_status,
+        save_intelligence_alerts, get_intelligence_alerts, update_alert_status
     )
     from backend.deepgram_service import transcribe_audio
     from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
-    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory
+    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
 except (ImportError, ModuleNotFoundError):
     # Retry after explicitly injecting ROOT_DIR
     if str(BASE_DIR) in sys.path:
@@ -74,11 +75,12 @@ except (ImportError, ModuleNotFoundError):
     sys.path.insert(0, str(BASE_DIR))
     from backend.database import (
         init_db, save_note, get_all_notes, delete_note, get_note_by_id,
-        get_commitments, get_pending_commitments, update_commitment_status
+        get_commitments, get_pending_commitments, update_commitment_status,
+        save_intelligence_alerts, get_intelligence_alerts, update_alert_status
     )
     from backend.deepgram_service import transcribe_audio
     from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
-    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory
+    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
 
 # Initialize database schema and migrations
 try:
@@ -237,14 +239,67 @@ st.markdown("""
         border-radius: 999px;
         display: inline-block;
     }
+    .badge-contradiction {
+        background: rgba(239, 68, 68, 0.18);
+        border: 1px solid rgba(239, 68, 68, 0.4);
+        color: #F87171;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
+    .badge-blocker {
+        background: rgba(245, 158, 11, 0.18);
+        border: 1px solid rgba(245, 158, 11, 0.4);
+        color: #FBBF24;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
+    .badge-high-sev {
+        background: rgba(220, 38, 38, 0.2);
+        border: 1px solid rgba(220, 38, 38, 0.5);
+        color: #EF4444;
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 6px;
+        display: inline-block;
+    }
+    .badge-resolved {
+        background: rgba(16, 185, 129, 0.18);
+        border: 1px solid rgba(16, 185, 129, 0.4);
+        color: #34D399;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
 </style>
 """, unsafe_allow_html=True)
 
-# 4. Fetch all notes
+# 4. Fetch all notes, commitments, and intelligence alerts
 try:
     all_notes = get_all_notes()
 except Exception:
     all_notes = []
+
+try:
+    all_commitments = get_commitments()
+except Exception:
+    all_commitments = []
+
+try:
+    all_alerts = get_intelligence_alerts()
+except Exception:
+    all_alerts = []
+
+pending_badge_count = sum(1 for c in all_commitments if c.get("status") == "pending" and c.get("item_type") == "commitment")
+active_alerts_count = sum(1 for a in all_alerts if a.get("status") == "active")
 
 # 5. Sidebar Navigation & Info
 with st.sidebar:
@@ -267,12 +322,13 @@ with st.sidebar:
     is_valid_format = bool(current_key and len(current_key) > 10 and not is_placeholder)
 
     # Live Metrics
-    col_m1, col_m2 = st.columns(2)
+    col_m1, col_m2, col_m3 = st.columns(3)
     with col_m1:
         st.metric("Saved Notes", len(all_notes))
     with col_m2:
-        model_name = os.getenv("DEEPGRAM_MODEL", "nova-3")
-        st.metric("Model", model_name.upper())
+        st.metric("Pending Tasks", pending_badge_count)
+    with col_m3:
+        st.metric("Active Alerts", active_alerts_count)
     
     st.divider()
     
@@ -366,19 +422,18 @@ if "fulfilled_commitment_ids" not in st.session_state:
     st.session_state["fulfilled_commitment_ids"] = []
 if "utterances" not in st.session_state:
     st.session_state["utterances"] = []
-
-# Fetch active commitments for tab badge
-try:
-    all_commitments = get_commitments()
-except Exception:
-    all_commitments = []
-
-pending_badge_count = sum(1 for c in all_commitments if c.get("status") == "pending" and c.get("item_type") == "commitment")
+if "active_intel_audio" not in st.session_state:
+    st.session_state["active_intel_audio"] = None
+if "active_intel_start" not in st.session_state:
+    st.session_state["active_intel_start"] = 0
+if "active_intel_label" not in st.session_state:
+    st.session_state["active_intel_label"] = ""
 
 # 8. Main Tabs Layout
-tab_record, tab_commitments, tab_search, tab_library = st.tabs([
+tab_record, tab_commitments, tab_intelligence, tab_search, tab_library = st.tabs([
     "🎙️ Record & Traceability Assistant", 
     f"✅ Commitments & Decisions ({pending_badge_count} Pending)",
+    f"🚨 Cross-Meeting Intelligence ({active_alerts_count} Active)",
     "🔍 AI Cross-Meeting Memory & Search", 
     f"📚 Notes & Audio Library ({len(all_notes)})"
 ])
@@ -636,6 +691,23 @@ with tab_record:
                             utterances=st.session_state["utterances"]
                         )
 
+                        # Cross-Meeting Intelligence: detect contradictions, reversals & recurring blockers
+                        try:
+                            historical_commitments = [c for c in get_commitments() if c.get("note_id") != note_id]
+                            detected_alerts = detect_cross_meeting_intelligence(
+                                new_note_id=note_id,
+                                new_note_title=note_title.strip(),
+                                new_transcript=final_text,
+                                new_utterances=st.session_state["utterances"],
+                                new_commitments=items_to_save,
+                                historical_commitments=historical_commitments
+                            )
+                            if detected_alerts:
+                                save_intelligence_alerts(detected_alerts)
+                                st.toast(f"🚨 {len(detected_alerts)} Cross-Meeting Intelligence Alert(s) Detected!", icon="⚠️")
+                        except Exception:
+                            pass
+
                         st.toast(f"Saved '{note_title}' with audio verification!", icon="✅")
                         st.session_state["curr_audio_bytes"] = None
                         st.session_state["transcript"] = ""
@@ -782,7 +854,147 @@ with tab_commitments:
             st.markdown("<hr style='margin: 8px 0; border: none; border-top: 1px solid rgba(255,255,255,0.06);'>", unsafe_allow_html=True)
 
 # ==========================================================
-# TAB 3: AI CROSS-MEETING MEMORY & SEMANTIC SEARCH
+# TAB 3: CROSS-MEETING INTELLIGENCE (CONTRADICTIONS & BLOCKERS)
+# ==========================================================
+with tab_intelligence:
+    st.markdown("### 🚨 Cross-Meeting Intelligence Dashboard")
+    st.caption("Automatically detects decision reversals, opposing statements, and recurring unresolved blockers across your recorded meetings.")
+
+    # Top summary metrics
+    tot_alerts = len(all_alerts)
+    high_sev = sum(1 for a in all_alerts if a.get("severity") == "high")
+    reversals_count = sum(1 for a in all_alerts if a.get("alert_type") in ["contradiction", "decision_reversal"])
+    blockers_count = sum(1 for a in all_alerts if a.get("alert_type") == "recurring_blocker")
+
+    col_ia1, col_ia2, col_ia3, col_ia4 = st.columns(4)
+    with col_ia1:
+        st.metric("Total Alerts", tot_alerts)
+    with col_ia2:
+        st.metric("High Severity", high_sev)
+    with col_ia3:
+        st.metric("Contradictions & Reversals", reversals_count)
+    with col_ia4:
+        st.metric("Recurring Blockers", blockers_count)
+
+    # Active audio player for alert provenance verification
+    if st.session_state.get("active_intel_audio") and os.path.exists(st.session_state["active_intel_audio"]):
+        st.markdown(f"##### 🔊 Audio Verification: `{st.session_state.get('active_intel_label', '')}`")
+        col_ia_aud, col_ia_close = st.columns([5, 1])
+        with col_ia_aud:
+            st.audio(
+                st.session_state["active_intel_audio"],
+                start_time=st.session_state.get("active_intel_start", 0)
+            )
+        with col_ia_close:
+            if st.button("✕ Close Audio", key="close_intel_aud_btn", use_container_width=True):
+                st.session_state["active_intel_audio"] = None
+                st.rerun()
+
+    # Filters
+    col_if1, col_if2, col_if3 = st.columns([1, 1, 1])
+    with col_if1:
+        status_flt = st.selectbox("Status Filter", ["All", "Active", "Resolved"], key="intel_status_filter")
+    with col_if2:
+        type_flt = st.selectbox("Alert Type", ["All", "Contradictions & Reversals", "Recurring Blockers"], key="intel_type_filter")
+    with col_if3:
+        sev_flt = st.selectbox("Severity", ["All", "High", "Medium"], key="intel_sev_filter")
+
+    filtered_alerts = all_alerts
+    if status_flt != "All":
+        filtered_alerts = [a for a in filtered_alerts if a.get("status", "").lower() == status_flt.lower()]
+    if type_flt == "Contradictions & Reversals":
+        filtered_alerts = [a for a in filtered_alerts if a.get("alert_type") in ["contradiction", "decision_reversal"]]
+    elif type_flt == "Recurring Blockers":
+        filtered_alerts = [a for a in filtered_alerts if a.get("alert_type") == "recurring_blocker"]
+    if sev_flt != "All":
+        filtered_alerts = [a for a in filtered_alerts if a.get("severity", "").lower() == sev_flt.lower()]
+
+    st.divider()
+
+    if not filtered_alerts:
+        if not all_alerts:
+            st.success("🎉 No contradictions, decision reversals, or recurring blockers detected across your meetings!", icon="🛡️")
+        else:
+            st.info("No intelligence alerts match the selected filters.")
+    else:
+        for a_idx, alert in enumerate(filtered_alerts):
+            aid = alert["id"]
+            a_type = alert.get("alert_type", "contradiction")
+            severity = alert.get("severity", "medium")
+            title = alert.get("title", "Alert")
+            explanation = alert.get("explanation", "")
+            status = alert.get("status", "active")
+            is_active = (status == "active")
+
+            old_note_id = alert.get("old_note_id", "")
+            old_title = alert.get("old_note_title", "Previous Meeting")
+            old_spk = alert.get("old_speaker", "Speaker 1")
+            old_time = float(alert.get("old_start_time", 0.0))
+
+            new_note_id = alert.get("new_note_id", "")
+            new_title = alert.get("new_note_title", "Current Meeting")
+            new_spk = alert.get("new_speaker", "Speaker 1")
+            new_time = float(alert.get("new_start_time", 0.0))
+
+            old_note = get_note_by_id(old_note_id) if old_note_id else None
+            new_note = get_note_by_id(new_note_id) if new_note_id else None
+
+            old_audio_path = old_note.get("audio_path", "") if old_note else ""
+            new_audio_path = new_note.get("audio_path", "") if new_note else ""
+
+            type_badge = "🔄 Decision Reversal" if a_type == "decision_reversal" else ("⚠️ Contradiction" if a_type == "contradiction" else "🚧 Recurring Blocker")
+            badge_class = "badge-contradiction" if "contradiction" in a_type or "reversal" in a_type else "badge-blocker"
+
+            with st.container(border=True):
+                col_top_l, col_top_r = st.columns([4, 1.2])
+                with col_top_l:
+                    st.markdown(f"#### {title}")
+                    st.markdown(f"""
+                    <span class="{badge_class}">{type_badge}</span>
+                    <span class="{'badge-high-sev' if severity == 'high' else 'meta-chip'}">🔥 {severity.upper()} SEVERITY</span>
+                    <span class="{'badge-resolved' if not is_active else 'meta-chip'}">{'✅ RESOLVED' if not is_active else '🔴 ACTIVE'}</span>
+                    """, unsafe_allow_html=True)
+                with col_top_r:
+                    btn_label = "Mark Resolved" if is_active else "Reopen Alert"
+                    if st.button(btn_label, key=f"btn_toggle_alert_{aid}_{a_idx}", use_container_width=True):
+                        update_alert_status(aid, "resolved" if is_active else "active")
+                        st.toast(f"Alert marked as {'resolved' if is_active else 'active'}!", icon="✅")
+                        st.rerun()
+
+                st.markdown(f"**Explanation:** {explanation}")
+
+                # Two-point provenance verification buttons side-by-side
+                st.markdown("##### 🔍 Voice Provenance & Verification:")
+                col_prov1, col_prov2 = st.columns(2)
+
+                with col_prov1:
+                    st.markdown(f"**Original Statement:** *{old_title}*")
+                    prov1_btn_text = f"▶ {format_time(old_time)} • {old_spk} — {old_title}"
+                    if st.button(prov1_btn_text, key=f"btn_prov1_{aid}_{a_idx}", use_container_width=True):
+                        if old_audio_path and os.path.exists(old_audio_path):
+                            st.session_state["active_intel_audio"] = old_audio_path
+                            st.session_state["active_intel_start"] = int(old_time)
+                            st.session_state["active_intel_label"] = f"{old_title} @ {format_time(old_time)} ({old_spk})"
+                            st.toast(f"Playing original clip: {old_title} at {format_time(old_time)}", icon="🎧")
+                            st.rerun()
+                        else:
+                            st.warning("Audio file for original statement is unavailable on disk.")
+
+                with col_prov2:
+                    st.markdown(f"**Conflicting / Follow-Up Statement:** *{new_title}*")
+                    prov2_btn_text = f"▶ {format_time(new_time)} • {new_spk} — {new_title}"
+                    if st.button(prov2_btn_text, key=f"btn_prov2_{aid}_{a_idx}", use_container_width=True):
+                        if new_audio_path and os.path.exists(new_audio_path):
+                            st.session_state["active_intel_audio"] = new_audio_path
+                            st.session_state["active_intel_start"] = int(new_time)
+                            st.session_state["active_intel_label"] = f"{new_title} @ {format_time(new_time)} ({new_spk})"
+                            st.toast(f"Playing conflicting clip: {new_title} at {format_time(new_time)}", icon="🎧")
+                            st.rerun()
+                        else:
+                            st.warning("Audio file for follow-up statement is unavailable on disk.")
+
+# ==========================================================
+# TAB 4: AI CROSS-MEETING MEMORY & SEMANTIC SEARCH
 # ==========================================================
 with tab_search:
     st.markdown("### 🔍 AI Cross-Meeting Memory & Search Studio")

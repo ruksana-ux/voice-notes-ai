@@ -2,6 +2,7 @@ import os
 import sqlite3
 import json
 from uuid import uuid4
+from datetime import datetime, timezone
 from .config import DATABASE_PATH
 
 
@@ -58,6 +59,58 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_note_id ON commitments(note_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_owner ON commitments(owner)")
+
+        # Intelligence Alerts table (Task 4: Cross-Meeting Intelligence)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS intelligence_alerts (
+                id TEXT PRIMARY KEY,
+                alert_type TEXT NOT NULL,
+                severity TEXT DEFAULT 'medium',
+                title TEXT NOT NULL,
+                explanation TEXT NOT NULL,
+                old_note_id TEXT,
+                old_note_title TEXT,
+                old_speaker TEXT,
+                old_start_time REAL DEFAULT 0.0,
+                new_note_id TEXT,
+                new_note_title TEXT,
+                new_speaker TEXT,
+                new_start_time REAL DEFAULT 0.0,
+                status TEXT DEFAULT 'active',
+                created_at TEXT NOT NULL
+            )
+        """)
+        # Safe migration for intelligence_alerts
+        cursor = conn.execute("PRAGMA table_info(intelligence_alerts)")
+        existing_alert_cols = [c[1] for c in cursor.fetchall()]
+        required_alert_cols = {
+            "id": "TEXT",
+            "alert_type": "TEXT",
+            "severity": "TEXT DEFAULT 'medium'",
+            "title": "TEXT",
+            "explanation": "TEXT",
+            "old_note_id": "TEXT",
+            "old_note_title": "TEXT",
+            "old_speaker": "TEXT",
+            "old_start_time": "REAL DEFAULT 0.0",
+            "new_note_id": "TEXT",
+            "new_note_title": "TEXT",
+            "new_speaker": "TEXT",
+            "new_start_time": "REAL DEFAULT 0.0",
+            "status": "TEXT DEFAULT 'active'",
+            "created_at": "TEXT"
+        }
+        for col, defn in required_alert_cols.items():
+            if col not in existing_alert_cols:
+                try:
+                    conn.execute(f"ALTER TABLE intelligence_alerts ADD COLUMN {col} {defn}")
+                except Exception:
+                    pass
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_old_note_id ON intelligence_alerts(old_note_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_new_note_id ON intelligence_alerts(new_note_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_status ON intelligence_alerts(status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_type ON intelligence_alerts(alert_type)")
 
 
 def save_note(note_id, title, transcript, created_at, summary="", action_items=None, audio_path="", utterances=None):
@@ -243,14 +296,17 @@ def delete_note(note_id):
         # 1. Delete associated commitments
         conn.execute("DELETE FROM commitments WHERE note_id = ?", (note_id,))
 
-        # 2. Delete note record
+        # 2. Delete associated intelligence alerts (Zero-Orphan cleanup)
+        conn.execute("DELETE FROM intelligence_alerts WHERE old_note_id = ? OR new_note_id = ?", (note_id, note_id))
+
+        # 3. Delete note record
         cursor = conn.execute("""
             DELETE FROM notes
             WHERE id = ?
         """, (note_id,))
         deleted = cursor.rowcount > 0
 
-        # 3. Physical file cleanup
+        # 4. Physical file cleanup
         if deleted and audio_path and os.path.exists(audio_path):
             try:
                 os.remove(audio_path)
@@ -258,4 +314,91 @@ def delete_note(note_id):
                 pass
 
         return deleted
+
+
+# ---------------------------------------------------------------------------
+# Cross-Meeting Intelligence Alerts Database Operations
+# ---------------------------------------------------------------------------
+
+def save_intelligence_alert(alert: dict) -> str:
+    """Saves a single cross-meeting intelligence alert to SQLite."""
+    alert_id = str(alert.get("id") or uuid4())
+    created_at = str(alert.get("created_at") or datetime.now(timezone.utc).isoformat())
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO intelligence_alerts
+            (id, alert_type, severity, title, explanation,
+             old_note_id, old_note_title, old_speaker, old_start_time,
+             new_note_id, new_note_title, new_speaker, new_start_time,
+             status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            alert_id,
+            str(alert.get("alert_type") or "contradiction"),
+            str(alert.get("severity") or "medium"),
+            str(alert.get("title") or "Cross-Meeting Alert"),
+            str(alert.get("explanation") or ""),
+            str(alert.get("old_note_id") or ""),
+            str(alert.get("old_note_title") or ""),
+            str(alert.get("old_speaker") or "Speaker 1"),
+            float(alert.get("old_start_time") or 0.0),
+            str(alert.get("new_note_id") or ""),
+            str(alert.get("new_note_title") or ""),
+            str(alert.get("new_speaker") or "Speaker 1"),
+            float(alert.get("new_start_time") or 0.0),
+            str(alert.get("status") or "active").lower(),
+            created_at
+        ))
+    return alert_id
+
+
+def save_intelligence_alerts(alerts: list) -> list:
+    """Saves a list of intelligence alerts to SQLite."""
+    saved_ids = []
+    for a in alerts:
+        if isinstance(a, dict):
+            saved_ids.append(save_intelligence_alert(a))
+    return saved_ids
+
+
+def get_intelligence_alerts(status: str = None, alert_type: str = None, note_id: str = None):
+    """Retrieves intelligence alerts with optional status, alert_type, and note_id filtering."""
+    query = "SELECT * FROM intelligence_alerts WHERE 1=1"
+    params = []
+    if status and status.lower() != "all":
+        query += " AND LOWER(status) = ?"
+        params.append(status.lower())
+    if alert_type and alert_type.lower() != "all":
+        query += " AND LOWER(alert_type) = ?"
+        params.append(alert_type.lower())
+    if note_id:
+        query += " AND (old_note_id = ? OR new_note_id = ?)"
+        params.extend([note_id, note_id])
+
+    query += " ORDER BY created_at DESC"
+    with get_connection() as conn:
+        rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_alert_status(alert_id: str, new_status: str):
+    """Updates the status of an intelligence alert ('active' or 'resolved')."""
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            UPDATE intelligence_alerts
+            SET status = ?
+            WHERE id = ?
+        """, (new_status.lower(), alert_id))
+        return cursor.rowcount > 0
+
+
+def delete_alerts_by_note_id(note_id: str):
+    """Deletes all intelligence alerts linked to a note."""
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            DELETE FROM intelligence_alerts
+            WHERE old_note_id = ? OR new_note_id = ?
+        """, (note_id, note_id))
+        return cursor.rowcount
+
 

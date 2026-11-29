@@ -4,6 +4,13 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+# Force a fully offline, deterministic environment before importing the backend.
+# The CI workflow sets these too; setting them here keeps local runs offline as well.
+os.environ["TESTING"] = "true"
+os.environ.setdefault("DEEPGRAM_API_KEY", "test_dummy_key")
+for _llm_key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
+    os.environ.pop(_llm_key, None)
+
 from backend.main import app
 from backend.config import MAX_AUDIO_SIZE, AUDIO_DIR
 from backend.database import init_db, get_commitments, get_note_by_id, get_intelligence_alerts
@@ -224,9 +231,25 @@ def test_cross_meeting_memory_rag():
     assert save_res.status_code == 200
     note_id = save_res.json()["note_id"]
 
-    # Query cross-meeting memory
+    # Query cross-meeting memory. Mock the RAG synthesis so this unit test needs
+    # neither a real Deepgram key nor a downloaded embedding model / ChromaDB.
+    mock_memory_answer = {
+        "answer": "We decided to deploy using Docker containers on Streamlit Cloud "
+                  "[Architecture Review @ 00:12 • Speaker 1].",
+        "sources": [{
+            "note_id": note_id,
+            "note_title": "Architecture Review",
+            "speaker": "Speaker 1",
+            "start_time": 12.4,
+            "end_time": 18.2,
+            "text": "We decided to deploy using Docker containers on Streamlit Cloud.",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "distance": 0.0
+        }]
+    }
     memory_req = {"question": "How did we decide to deploy?", "top_k": 3}
-    rag_res = client.post("/api/memory/ask", json=memory_req)
+    with patch("backend.main.ask_cross_meeting_memory", return_value=mock_memory_answer):
+        rag_res = client.post("/api/memory/ask", json=memory_req)
     assert rag_res.status_code == 200
     data = rag_res.json()
 
@@ -236,7 +259,7 @@ def test_cross_meeting_memory_rag():
     assert "sources" in data
     assert len(data["sources"]) > 0
 
-    # Verify source citation fields
+    # Verify source citation fields (schema used by Task 4 alert provenance too)
     top_source = data["sources"][0]
     assert "speaker" in top_source
     assert "start_time" in top_source

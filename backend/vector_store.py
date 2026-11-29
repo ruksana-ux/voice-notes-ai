@@ -59,6 +59,10 @@ embedding_model = None
 
 def get_embedding_model():
     global embedding_model
+    # Unit tests must stay completely offline: never load (or download) a
+    # sentence-transformers model when running under the CI test environment.
+    if os.getenv("TESTING", "").lower() == "true":
+        return None
     if embedding_model is None:
         try:
             from sentence_transformers import SentenceTransformer

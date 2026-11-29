@@ -26,5 +26,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run offline unit tests
+        env:
+          PYTHONPATH: .
+          DEEPGRAM_API_KEY: "test_dummy_key"
+          TESTING: "true"
         run: |
           pytest tests/ -v

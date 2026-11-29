@@ -60,7 +60,10 @@ except Exception:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
 try:
-    from backend.database import init_db, save_note, get_all_notes, delete_note, get_note_by_id
+    from backend.database import (
+        init_db, save_note, get_all_notes, delete_note, get_note_by_id,
+        get_commitments, get_pending_commitments, update_commitment_status
+    )
     from backend.deepgram_service import transcribe_audio
     from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
     from backend.ai_service import analyze_transcript, ask_cross_meeting_memory
@@ -69,7 +72,10 @@ except (ImportError, ModuleNotFoundError):
     if str(BASE_DIR) in sys.path:
         sys.path.remove(str(BASE_DIR))
     sys.path.insert(0, str(BASE_DIR))
-    from backend.database import init_db, save_note, get_all_notes, delete_note, get_note_by_id
+    from backend.database import (
+        init_db, save_note, get_all_notes, delete_note, get_note_by_id,
+        get_commitments, get_pending_commitments, update_commitment_status
+    )
     from backend.deepgram_service import transcribe_audio
     from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
     from backend.ai_service import analyze_transcript, ask_cross_meeting_memory
@@ -188,6 +194,48 @@ st.markdown("""
         padding: 20px 24px;
         margin-bottom: 18px;
         box-shadow: 0 8px 24px -8px rgba(99, 102, 241, 0.25);
+    }
+    
+    /* Commitment & Decision Cards */
+    .badge-decision {
+        background: rgba(14, 165, 233, 0.18);
+        border: 1px solid rgba(14, 165, 233, 0.35);
+        color: #38BDF8;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
+    .badge-commitment {
+        background: rgba(168, 85, 247, 0.18);
+        border: 1px solid rgba(168, 85, 247, 0.35);
+        color: #C084FC;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
+    .badge-deadline {
+        background: rgba(245, 158, 11, 0.15);
+        border: 1px solid rgba(245, 158, 11, 0.3);
+        color: #FBBF24;
+        font-size: 0.75rem;
+        font-weight: 600;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
+    }
+    .badge-owner {
+        background: rgba(99, 102, 241, 0.15);
+        border: 1px solid rgba(99, 102, 241, 0.3);
+        color: #818CF8;
+        font-size: 0.75rem;
+        font-weight: 600;
+        padding: 3px 10px;
+        border-radius: 999px;
+        display: inline-block;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -312,12 +360,25 @@ if "summary" not in st.session_state:
     st.session_state["summary"] = ""
 if "action_items" not in st.session_state:
     st.session_state["action_items"] = []
+if "commitments" not in st.session_state:
+    st.session_state["commitments"] = []
+if "fulfilled_commitment_ids" not in st.session_state:
+    st.session_state["fulfilled_commitment_ids"] = []
 if "utterances" not in st.session_state:
     st.session_state["utterances"] = []
 
+# Fetch active commitments for tab badge
+try:
+    all_commitments = get_commitments()
+except Exception:
+    all_commitments = []
+
+pending_badge_count = sum(1 for c in all_commitments if c.get("status") == "pending" and c.get("item_type") == "commitment")
+
 # 8. Main Tabs Layout
-tab_record, tab_search, tab_library = st.tabs([
+tab_record, tab_commitments, tab_search, tab_library = st.tabs([
     "🎙️ Record & Traceability Assistant", 
+    f"✅ Commitments & Decisions ({pending_badge_count} Pending)",
     "🔍 AI Cross-Meeting Memory & Search", 
     f"📚 Notes & Audio Library ({len(all_notes)})"
 ])
@@ -392,13 +453,25 @@ with tab_record:
                                 if not transcript_text:
                                     st.warning("No speech detected in audio. Please try recording again.")
                                 else:
-                                    analysis = analyze_transcript(transcript_text, dg_summary, utterances)
+                                    pending_comm = get_pending_commitments()
+                                    analysis = analyze_transcript(
+                                        transcript_text,
+                                        dg_summary,
+                                        utterances,
+                                        pending_commitments=pending_comm
+                                    )
                                     st.session_state["transcript"] = transcript_text
                                     st.session_state["summary"] = analysis.get("summary", "")
                                     st.session_state["action_items"] = analysis.get("action_items", [])
+                                    st.session_state["commitments"] = analysis.get("commitments", [])
+                                    st.session_state["fulfilled_commitment_ids"] = analysis.get("fulfilled_commitment_ids", [])
                                     st.session_state["utterances"] = utterances
                                     st.session_state["preview_seek_time"] = 0
-                                    st.toast("Diarized Transcription & Linked Tasks Ready!", icon="🎉")
+                                    
+                                    if analysis.get("fulfilled_commitment_ids"):
+                                        st.toast(f"🎉 Detected {len(analysis['fulfilled_commitment_ids'])} prior commitment(s) fulfilled!", icon="✅")
+                                    else:
+                                        st.toast("Diarized Transcription & Linked Tasks Ready!", icon="🎉")
                                     st.rerun()
                             except Exception as e:
                                 st.error(f"Transcription failed: {e}")
@@ -410,6 +483,8 @@ with tab_record:
                     st.session_state["transcript"] = ""
                     st.session_state["summary"] = ""
                     st.session_state["action_items"] = []
+                    st.session_state["commitments"] = []
+                    st.session_state["fulfilled_commitment_ids"] = []
                     st.session_state["utterances"] = []
                     st.session_state["preview_seek_time"] = 0
                     st.session_state["recorder_key"] += 1
@@ -448,13 +523,22 @@ with tab_record:
                     col_btn_time, col_task_text = st.columns([1, 3])
                     st_val = float(item.get("start_time", 0.0))
                     spk_val = item.get("speaker", "Speaker 1")
+                    owner_val = item.get("owner", spk_val)
+                    item_type_val = item.get("item_type", "commitment")
+                    dl_val = item.get("deadline", "No deadline")
+                    t_badge = "📌 Decision" if item_type_val == "decision" else "📋 Commitment"
                     
                     with col_btn_time:
                         if st.button(f"▶ {format_time(st_val)} • {spk_val}", key=f"prev_act_seek_{a_idx}"):
                             st.session_state["preview_seek_time"] = int(st_val)
                             st.rerun()
                     with col_task_text:
-                        st.checkbox(item.get("task", ""), value=False, key=f"prev_chk_{a_idx}")
+                        st.markdown(f"**{item.get('task', '')}**")
+                        st.markdown(f"""
+                        <span class="badge-{'decision' if item_type_val == 'decision' else 'commitment'}">{t_badge}</span>
+                        <span class="badge-owner">👤 {owner_val}</span>
+                        <span class="badge-deadline">⏰ {dl_val}</span>
+                        """, unsafe_allow_html=True)
             else:
                 st.write("No action items detected yet. Transcribe an audio recording above.")
 
@@ -524,6 +608,12 @@ with tab_record:
                                 f.write(st.session_state["curr_audio_bytes"])
                             audio_path = str(dest_file)
 
+                        # Auto-fulfill prior commitments confirmed in this meeting
+                        for cid in st.session_state.get("fulfilled_commitment_ids", []):
+                            update_commitment_status(cid, "fulfilled")
+
+                        items_to_save = st.session_state.get("commitments") or st.session_state["action_items"]
+
                         # Save to SQLite
                         save_note(
                             note_id,
@@ -531,7 +621,7 @@ with tab_record:
                             final_text,
                             created_at,
                             summary=st.session_state["summary"],
-                            action_items=st.session_state["action_items"],
+                            action_items=items_to_save,
                             audio_path=audio_path,
                             utterances=st.session_state["utterances"]
                         )
@@ -551,6 +641,8 @@ with tab_record:
                         st.session_state["transcript"] = ""
                         st.session_state["summary"] = ""
                         st.session_state["action_items"] = []
+                        st.session_state["commitments"] = []
+                        st.session_state["fulfilled_commitment_ids"] = []
                         st.session_state["utterances"] = []
                         st.session_state["preview_seek_time"] = 0
                         st.session_state["recorder_key"] += 1
@@ -560,7 +652,137 @@ with tab_record:
                         st.error(f"Failed to save note: {e}")
 
 # ==========================================================
-# TAB 2: AI CROSS-MEETING MEMORY & SEMANTIC SEARCH
+# TAB 2: COMMITMENTS & DECISIONS TRACKER
+# ==========================================================
+with tab_commitments:
+    st.markdown("### ✅ Commitments & Decisions Tracker")
+    st.caption("Track action items, deliverables, and consensus decisions across all meetings with owner accountability and clickable audio verification.")
+
+    try:
+        commitments_list = get_commitments()
+    except Exception:
+        commitments_list = []
+
+    # Summary Metrics
+    total_c = len(commitments_list)
+    pending_c = sum(1 for c in commitments_list if c.get("status") == "pending" and c.get("item_type") == "commitment")
+    fulfilled_c = sum(1 for c in commitments_list if c.get("status") == "fulfilled")
+    decisions_c = sum(1 for c in commitments_list if c.get("item_type") == "decision")
+
+    col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+    with col_m1:
+        st.metric("Total Items", total_c)
+    with col_m2:
+        st.metric("Pending Tasks", pending_c)
+    with col_m3:
+        st.metric("Fulfilled", fulfilled_c)
+    with col_m4:
+        st.metric("Decisions", decisions_c)
+
+    # Active Audio Player for verification
+    if st.session_state.get("active_comm_audio") and os.path.exists(st.session_state["active_comm_audio"]):
+        st.markdown(f"##### 🔊 Listening to Commitment Source: `{st.session_state.get('active_comm_label', '')}`")
+        col_c_aud, col_c_close = st.columns([5, 1])
+        with col_c_aud:
+            st.audio(
+                st.session_state["active_comm_audio"],
+                start_time=st.session_state.get("active_comm_start", 0)
+            )
+        with col_c_close:
+            if st.button("✕ Close Audio", key="close_comm_aud_btn", use_container_width=True):
+                st.session_state["active_comm_audio"] = None
+                st.rerun()
+
+    # Filter controls
+    col_f1, col_f2, col_f3 = st.columns([1, 1, 2])
+    with col_f1:
+        status_filter = st.selectbox("Status Filter", ["All", "Pending", "Fulfilled"], key="comm_status_filter")
+    with col_f2:
+        type_filter = st.selectbox("Type Filter", ["All", "Commitments", "Decisions"], key="comm_type_filter")
+    with col_f3:
+        owners_list = sorted(list(set(c.get("owner", "Speaker 1") for c in commitments_list if c.get("owner"))))
+        owner_filter = st.selectbox("Owner Filter", ["All"] + owners_list, key="comm_owner_filter")
+
+    # Apply filters
+    filtered_commitments = commitments_list
+    if status_filter != "All":
+        filtered_commitments = [c for c in filtered_commitments if c.get("status", "").lower() == status_filter.lower()]
+    if type_filter == "Commitments":
+        filtered_commitments = [c for c in filtered_commitments if c.get("item_type", "").lower() == "commitment"]
+    elif type_filter == "Decisions":
+        filtered_commitments = [c for c in filtered_commitments if c.get("item_type", "").lower() == "decision"]
+    if owner_filter != "All":
+        filtered_commitments = [c for c in filtered_commitments if c.get("owner", "").lower() == owner_filter.lower()]
+
+    st.divider()
+
+    if not filtered_commitments:
+        if not commitments_list:
+            st.info("No commitments or decisions tracked yet! Record a meeting to extract action items and decisions.")
+        else:
+            st.info("No items match the selected filters.")
+    else:
+        for idx, item in enumerate(filtered_commitments):
+            c_id = item["id"]
+            is_fulfilled = (item.get("status") == "fulfilled")
+            item_type = item.get("item_type", "commitment")
+            owner = item.get("owner", "Speaker 1")
+            speaker = item.get("speaker", owner)
+            deadline = item.get("deadline", "No deadline")
+            start_t = float(item.get("start_time", 0.0))
+            note_title = item.get("note_title", "Meeting")
+            note_id = item.get("note_id", "")
+
+            # Fetch physical audio file if available
+            note_obj = get_note_by_id(note_id)
+            audio_file = note_obj.get("audio_path", "") if note_obj else ""
+
+            col_chk, col_content, col_audio = st.columns([0.5, 4, 1.8])
+
+            with col_chk:
+                new_state = st.checkbox(
+                    "",
+                    value=is_fulfilled,
+                    key=f"chk_comm_status_{c_id}",
+                    label_visibility="collapsed"
+                )
+                if new_state != is_fulfilled:
+                    update_commitment_status(c_id, "fulfilled" if new_state else "pending")
+                    st.toast(f"Marked as {'Fulfilled' if new_state else 'Pending'}!", icon="✅" if new_state else "⏳")
+                    st.rerun()
+
+            with col_content:
+                txt = item.get("commitment_text", "")
+                if is_fulfilled:
+                    st.markdown(f"~~**{txt}**~~")
+                else:
+                    st.markdown(f"**{txt}**")
+
+                type_badge = "📌 Decision" if item_type == "decision" else "📋 Commitment"
+                st.markdown(f"""
+                <span class="badge-{'decision' if item_type == 'decision' else 'commitment'}">{type_badge}</span>
+                <span class="badge-owner">👤 {owner}</span>
+                <span class="badge-deadline">⏰ {deadline}</span>
+                <span class="meta-chip">📝 {note_title}</span>
+                """, unsafe_allow_html=True)
+
+            with col_audio:
+                btn_txt = f"▶ {format_time(start_t)} • {speaker}"
+                if audio_file and os.path.exists(audio_file):
+                    if st.button(btn_txt, key=f"btn_play_comm_{c_id}", use_container_width=True):
+                        st.session_state["active_comm_audio"] = audio_file
+                        st.session_state["active_comm_start"] = int(start_t)
+                        st.session_state["active_comm_label"] = f"{note_title} @ {format_time(start_t)} ({speaker})"
+                        st.session_state[f"saved_seek_{note_id}"] = int(start_t)
+                        st.toast(f"Playing verified clip: {note_title} at {format_time(start_t)}", icon="🎧")
+                        st.rerun()
+                else:
+                    st.markdown(f"`▶ {format_time(start_t)} • {speaker}`")
+
+            st.markdown("<hr style='margin: 8px 0; border: none; border-top: 1px solid rgba(255,255,255,0.06);'>", unsafe_allow_html=True)
+
+# ==========================================================
+# TAB 3: AI CROSS-MEETING MEMORY & SEMANTIC SEARCH
 # ==========================================================
 with tab_search:
     st.markdown("### 🔍 AI Cross-Meeting Memory & Search Studio")
@@ -796,7 +1018,16 @@ with tab_library:
                             else:
                                 st.markdown(f"`{format_time(task_st)} • {task_spk}`")
                         with col_task:
-                            st.checkbox(task_text, value=False, key=f"saved_chk_{note['id']}_{i_idx}")
+                            item_t = itm.get("item_type", "commitment") if isinstance(itm, dict) else "commitment"
+                            owner = itm.get("owner", task_spk) if isinstance(itm, dict) else task_spk
+                            dl = itm.get("deadline", "No deadline") if isinstance(itm, dict) else "No deadline"
+                            t_badge = "📌 Decision" if item_t == "decision" else "📋 Commitment"
+                            st.markdown(f"**{task_text}**")
+                            st.markdown(f"""
+                            <span class="badge-{'decision' if item_t == 'decision' else 'commitment'}">{t_badge}</span>
+                            <span class="badge-owner">👤 {owner}</span>
+                            <span class="badge-deadline">⏰ {dl}</span>
+                            """, unsafe_allow_html=True)
 
                 # Diarized Utterances Timeline
                 if utterances:

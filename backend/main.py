@@ -1,23 +1,36 @@
 import base64
 import os
+from contextlib import asynccontextmanager
 from typing import List, Optional, Any
 from uuid import uuid4
 from datetime import datetime, timezone
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from pydantic import BaseModel
 
-from .database import init_db, save_note, get_all_notes, delete_note
+from .database import (
+    init_db, save_note, get_all_notes, delete_note, get_note_by_id,
+    get_commitments, get_pending_commitments, update_commitment_status
+)
 from .deepgram_service import transcribe_audio
 from .vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
 from .ai_service import analyze_transcript, ask_cross_meeting_memory
 from .config import MAX_AUDIO_SIZE, AUDIO_DIR
 
-app = FastAPI(title="Deepgram AI Voice Assistant", version="3.0")
 
-
-@app.on_event("startup")
-def startup():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     init_db()
+    yield
+
+
+app = FastAPI(
+    title="Deepgram AI Voice Assistant",
+    version="3.0",
+    lifespan=lifespan
+)
+
+# Ensure database tables exist immediately upon import
+init_db()
 
 
 @app.get("/")
@@ -29,7 +42,8 @@ def home():
         "features": [
             "Deepgram Nova-3 Diarization & Utterances",
             "ChromaDB Semantic Vector Search",
-            "Timestamped AI Action-Item Extractor",
+            "Cross-Meeting Memory RAG Q&A",
+            "Decisions & Commitments Tracking",
             "Zero-Orphan Audio Storage"
         ]
     }
@@ -84,13 +98,21 @@ async def transcribe(file: UploadFile = File(...)):
                 detail="No speech detected. Please record again."
             )
 
-        # AI Action Item & Summary Extraction with timestamp linking
-        analysis = analyze_transcript(transcript, dg_summary, utterances)
+        # AI Action Item & Summary Extraction with timestamp linking & prior commitments
+        pending_commitments = get_pending_commitments()
+        analysis = analyze_transcript(
+            transcript,
+            dg_summary,
+            utterances,
+            pending_commitments=pending_commitments
+        )
 
         return {
             "transcript": transcript,
             "summary": analysis.get("summary", ""),
             "action_items": analysis.get("action_items", []),
+            "commitments": analysis.get("commitments", []),
+            "fulfilled_commitment_ids": analysis.get("fulfilled_commitment_ids", []),
             "utterances": utterances
         }
 
@@ -107,6 +129,7 @@ async def transcribe(file: UploadFile = File(...)):
 class AnalyzeRequest(BaseModel):
     transcript: str
     utterances: Optional[List[Any]] = []
+    created_at: Optional[str] = None
 
 
 @app.post("/notes/analyze")
@@ -114,7 +137,13 @@ class AnalyzeRequest(BaseModel):
 def analyze_text(req: AnalyzeRequest):
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript cannot be empty.")
-    return analyze_transcript(req.transcript.strip(), utterances=req.utterances)
+    pending = get_pending_commitments()
+    return analyze_transcript(
+        req.transcript.strip(),
+        utterances=req.utterances,
+        pending_commitments=pending,
+        created_at=req.created_at
+    )
 
 
 # 3. Save note with action items, utterances and audio bytes
@@ -123,6 +152,8 @@ class NoteRequest(BaseModel):
     transcript: str
     summary: Optional[str] = ""
     action_items: Optional[List[Any]] = []
+    commitments: Optional[List[Any]] = []
+    fulfilled_commitment_ids: Optional[List[str]] = []
     utterances: Optional[List[Any]] = []
     audio_base64: Optional[str] = None
     audio_ext: Optional[str] = "wav"
@@ -154,6 +185,28 @@ def create_note(note: NoteRequest):
             # Continue even if audio save fails
             pass
 
+    # Extract commitments or use provided
+    items_to_save = note.commitments or note.action_items or []
+    fulfilled_ids = list(note.fulfilled_commitment_ids or [])
+
+    # If no commitments passed explicitly, extract them automatically
+    if not items_to_save:
+        pending = get_pending_commitments()
+        analysis = analyze_transcript(
+            note.transcript.strip(),
+            utterances=note.utterances,
+            pending_commitments=pending,
+            created_at=created_at
+        )
+        items_to_save = analysis.get("commitments", [])
+        if not note.summary:
+            note.summary = analysis.get("summary", "")
+        fulfilled_ids.extend(analysis.get("fulfilled_commitment_ids", []))
+
+    # Auto-fulfill prior commitments confirmed in this meeting
+    for cid in fulfilled_ids:
+        update_commitment_status(cid, "fulfilled")
+
     try:
         save_note(
             note_id,
@@ -161,7 +214,7 @@ def create_note(note: NoteRequest):
             note.transcript.strip(),
             created_at,
             summary=note.summary.strip() if note.summary else "",
-            action_items=note.action_items or [],
+            action_items=items_to_save,
             audio_path=audio_path,
             utterances=note.utterances or []
         )
@@ -178,7 +231,9 @@ def create_note(note: NoteRequest):
         return {
             "message": "Note saved successfully",
             "note_id": note_id,
-            "audio_path": audio_path
+            "audio_path": audio_path,
+            "commitments_count": len(items_to_save),
+            "fulfilled_commitments": fulfilled_ids
         }
 
     except Exception as e:
@@ -214,7 +269,7 @@ def search_voice_notes(query: str):
     return semantic_search(query)
 
 
-# 6. Delete a note (Deletes SQLite row, ChromaDB vector, and physical audio file)
+# 6. Delete a note (Deletes SQLite row, ChromaDB vector, commitments, and physical audio file)
 @app.delete("/notes/{note_id}")
 @app.delete("/api/notes/{note_id}")
 def delete_voice_note(note_id: str):
@@ -233,7 +288,41 @@ def delete_voice_note(note_id: str):
     }
 
 
-# 7. Cross-Meeting Conversational Memory RAG Q&A with Clickable Timestamp Citations
+# 7. Commitments and Decisions Management
+@app.get("/commitments")
+@app.get("/api/commitments")
+def list_commitments(status: Optional[str] = None, owner: Optional[str] = None, item_type: Optional[str] = None):
+    return get_commitments(status=status, owner=owner, item_type=item_type)
+
+
+class CommitmentUpdateRequest(BaseModel):
+    status: Optional[str] = None
+
+
+@app.patch("/commitments/{commitment_id}")
+@app.patch("/api/commitments/{commitment_id}")
+def patch_commitment(commitment_id: str, req: Optional[CommitmentUpdateRequest] = None):
+    new_status = req.status if req and req.status else None
+    if not new_status:
+        # Toggle current status
+        current_rows = get_commitments()
+        curr = next((c for c in current_rows if c["id"] == commitment_id), None)
+        if not curr:
+            raise HTTPException(status_code=404, detail="Commitment not found.")
+        new_status = "fulfilled" if curr.get("status") == "pending" else "pending"
+
+    updated = update_commitment_status(commitment_id, new_status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Commitment not found.")
+
+    return {
+        "message": "Commitment status updated successfully",
+        "id": commitment_id,
+        "status": new_status.lower()
+    }
+
+
+# 8. Cross-Meeting Conversational Memory RAG Q&A with Clickable Timestamp Citations
 class MemoryAskRequest(BaseModel):
     question: str
     top_k: Optional[int] = 6
@@ -258,4 +347,3 @@ def memory_ask(req: MemoryAskRequest):
             status_code=500,
             detail=f"Cross-meeting memory query failed: {str(e)}"
         )
-

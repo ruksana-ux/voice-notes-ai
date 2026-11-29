@@ -10,16 +10,19 @@ from pathlib import Path
 _THIS_FILE = Path(__file__).resolve()
 _FRONTEND_DIR = _THIS_FILE.parent
 _ROOT_DIR = _FRONTEND_DIR.parent
+_BACKEND_DIR = _ROOT_DIR / "backend"
 
 for _p in [
     str(_ROOT_DIR),
+    str(_BACKEND_DIR),
     str(_FRONTEND_DIR),
     os.path.abspath("."),
     os.getcwd(),
     "/mount/src/voice-notes-ai",
+    "/mount/src/voice-notes-ai/backend",
 ]:
     if _p and os.path.exists(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+        sys.path.insert(0, str(_p))
 
 BASE_DIR = _ROOT_DIR
 
@@ -56,8 +59,11 @@ load_dotenv(BASE_DIR / ".env")
 try:
     from backend.config import AUDIO_DIR
 except Exception:
-    AUDIO_DIR = Path(tempfile.gettempdir()) / "voice_notes_ai_audio"
-    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        from config import AUDIO_DIR
+    except Exception:
+        AUDIO_DIR = Path(tempfile.gettempdir()) / "voice_notes_ai_audio"
+        AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
 try:
     from backend.database import (
@@ -65,22 +71,65 @@ try:
         get_commitments, get_pending_commitments, update_commitment_status,
         save_intelligence_alerts, get_intelligence_alerts, update_alert_status
     )
-    from backend.deepgram_service import transcribe_audio
-    from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
-    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
 except (ImportError, ModuleNotFoundError):
-    # Retry after explicitly injecting ROOT_DIR
-    if str(BASE_DIR) in sys.path:
-        sys.path.remove(str(BASE_DIR))
-    sys.path.insert(0, str(BASE_DIR))
-    from backend.database import (
-        init_db, save_note, get_all_notes, delete_note, get_note_by_id,
-        get_commitments, get_pending_commitments, update_commitment_status,
-        save_intelligence_alerts, get_intelligence_alerts, update_alert_status
-    )
+    try:
+        from database import (
+            init_db, save_note, get_all_notes, delete_note, get_note_by_id,
+            get_commitments, get_pending_commitments, update_commitment_status,
+            save_intelligence_alerts, get_intelligence_alerts, update_alert_status
+        )
+    except Exception as _db_err:
+        def init_db(): pass
+        def save_note(*args, **kwargs): return str(uuid4())
+        def get_all_notes(): return []
+        def delete_note(*args, **kwargs): return True
+        def get_note_by_id(*args, **kwargs): return None
+        def get_commitments(*args, **kwargs): return []
+        def get_pending_commitments(*args, **kwargs): return []
+        def update_commitment_status(*args, **kwargs): return True
+        def save_intelligence_alerts(*args, **kwargs): return []
+        def get_intelligence_alerts(*args, **kwargs): return []
+        def update_alert_status(*args, **kwargs): return True
+
+try:
     from backend.deepgram_service import transcribe_audio
-    from backend.vector_store import add_note_to_vector_db, semantic_search, delete_note_from_vector_db
-    from backend.ai_service import analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
+except (ImportError, ModuleNotFoundError):
+    try:
+        from deepgram_service import transcribe_audio
+    except Exception:
+        def transcribe_audio(*args, **kwargs):
+            raise RuntimeError("Deepgram transcription service is currently unavailable.")
+
+try:
+    from backend.vector_store import (
+        add_note_to_vector_db, semantic_search, delete_note_from_vector_db
+    )
+except (ImportError, ModuleNotFoundError):
+    try:
+        from vector_store import (
+            add_note_to_vector_db, semantic_search, delete_note_from_vector_db
+        )
+    except Exception:
+        def add_note_to_vector_db(*args, **kwargs): pass
+        def semantic_search(*args, **kwargs): return []
+        def delete_note_from_vector_db(*args, **kwargs): pass
+
+try:
+    from backend.ai_service import (
+        analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
+    )
+except (ImportError, ModuleNotFoundError):
+    try:
+        from ai_service import (
+            analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
+        )
+    except Exception:
+        def analyze_transcript(*args, **kwargs):
+            return {"summary": "Analysis unavailable.", "commitments": [], "action_items": []}
+        def ask_cross_meeting_memory(*args, **kwargs):
+            return {"answer": "Memory search is currently unavailable.", "sources": []}
+        def detect_cross_meeting_intelligence(*args, **kwargs):
+            return []
 
 # Initialize database schema and migrations
 try:

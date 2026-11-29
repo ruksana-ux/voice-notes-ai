@@ -577,7 +577,13 @@ def ask_cross_meeting_memory(question: str, top_k: int = 6) -> dict:
     1. Retrieves top_k timestamped utterance chunks from ChromaDB.
     2. Synthesizes an answer with inline citations grounded in audio recordings.
     """
-    from .vector_store import search_utterances
+    try:
+        from .vector_store import search_utterances
+    except (ImportError, ValueError):
+        try:
+            from backend.vector_store import search_utterances
+        except (ImportError, ValueError):
+            from vector_store import search_utterances
     clean_q = question.strip()
     if not clean_q:
         return {

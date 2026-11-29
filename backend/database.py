@@ -1,13 +1,31 @@
 import os
 import sqlite3
 import json
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timezone
-from .config import DATABASE_PATH
+
+try:
+    from .config import DATABASE_PATH
+except (ImportError, ValueError):
+    try:
+        from backend.config import DATABASE_PATH
+    except (ImportError, ValueError):
+        from config import DATABASE_PATH
 
 
 def get_connection():
-    conn = sqlite3.connect(DATABASE_PATH)
+    global DATABASE_PATH
+    try:
+        if isinstance(DATABASE_PATH, Path):
+            DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(DATABASE_PATH)
+    except Exception:
+        fallback_path = Path(tempfile.gettempdir()) / "voice_notes.db"
+        DATABASE_PATH = fallback_path
+        conn = sqlite3.connect(DATABASE_PATH)
+
     conn.row_factory = sqlite3.Row
     return conn
 

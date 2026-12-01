@@ -1,161 +1,214 @@
-import os
-import sqlite3
+import asyncio
+import concurrent.futures
 import json
-import tempfile
-from pathlib import Path
-from uuid import uuid4
+import os
+import weakref
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+import asyncpg
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 try:
-    from .config import DATABASE_PATH
+    from .config import (
+        DEFAULT_ORG_ID,
+        DEFAULT_USER_ID,
+        get_async_database_url,
+        get_raw_postgres_url,
+    )
 except (ImportError, ValueError):
     try:
-        from backend.config import DATABASE_PATH
+        from backend.config import (
+            DEFAULT_ORG_ID,
+            DEFAULT_USER_ID,
+            get_async_database_url,
+            get_raw_postgres_url,
+        )
     except (ImportError, ValueError):
-        from config import DATABASE_PATH
+        from config import (
+            DEFAULT_ORG_ID,
+            DEFAULT_USER_ID,
+            get_async_database_url,
+            get_raw_postgres_url,
+        )
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+# Cache one AsyncEngine per running event loop to prevent "Event loop is closed"
+# across FastAPI TestClient, uvicorn, and Streamlit sync-wrapper invocations.
+_loop_engines: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncEngine]" = weakref.WeakKeyDictionary()
 
 
-def get_connection():
-    global DATABASE_PATH
+def _get_engine() -> AsyncEngine:
+    db_url = get_async_database_url()
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is not configured.")
+    loop = asyncio.get_running_loop()
+    engine = _loop_engines.get(loop)
+    if engine is None:
+        engine = create_async_engine(
+            db_url,
+            pool_pre_ping=True,
+            connect_args={"statement_cache_size": 0},
+        )
+        _loop_engines[loop] = engine
+    return engine
+
+
+def _get_session_factory() -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(_get_engine(), expire_on_commit=False, class_=AsyncSession)
+
+
+def _run_sync(coro):
+    """Runs an async coroutine safely from synchronous contexts (e.g. Streamlit)."""
     try:
-        if isinstance(DATABASE_PATH, Path):
-            DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(DATABASE_PATH)
-    except Exception:
-        fallback_path = Path(tempfile.gettempdir()) / "voice_notes.db"
-        DATABASE_PATH = fallback_path
-        conn = sqlite3.connect(DATABASE_PATH)
-
-    conn.row_factory = sqlite3.Row
-    return conn
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
-def init_db():
-    with get_connection() as conn:
-        # Notes table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS notes (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                transcript TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                summary TEXT,
-                action_items TEXT,
-                audio_path TEXT,
-                utterances_json TEXT
-            )
-        """)
-        # Safe migration: ensure all columns exist in legacy databases
-        cursor = conn.execute("PRAGMA table_info(notes)")
-        existing_cols = [col[1] for col in cursor.fetchall()]
-        if "summary" not in existing_cols:
-            conn.execute("ALTER TABLE notes ADD COLUMN summary TEXT")
-        if "action_items" not in existing_cols:
-            conn.execute("ALTER TABLE notes ADD COLUMN action_items TEXT")
-        if "audio_path" not in existing_cols:
-            conn.execute("ALTER TABLE notes ADD COLUMN audio_path TEXT")
-        if "utterances_json" not in existing_cols:
-            conn.execute("ALTER TABLE notes ADD COLUMN utterances_json TEXT")
-
-        # Commitments & Decisions table
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS commitments (
-                id TEXT PRIMARY KEY,
-                note_id TEXT NOT NULL,
-                note_title TEXT NOT NULL,
-                owner TEXT,
-                commitment_text TEXT NOT NULL,
-                item_type TEXT DEFAULT 'commitment',
-                deadline TEXT DEFAULT 'No deadline',
-                status TEXT DEFAULT 'pending',
-                speaker TEXT,
-                start_time REAL DEFAULT 0.0,
-                created_at TEXT NOT NULL
-            )
-        """)
-        # Indexes for fast querying
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_note_id ON commitments(note_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments(status)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_owner ON commitments(owner)")
-
-        # Intelligence Alerts table (Task 4: Cross-Meeting Intelligence)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS intelligence_alerts (
-                id TEXT PRIMARY KEY,
-                alert_type TEXT NOT NULL,
-                severity TEXT DEFAULT 'medium',
-                title TEXT NOT NULL,
-                explanation TEXT NOT NULL,
-                old_note_id TEXT,
-                old_note_title TEXT,
-                old_speaker TEXT,
-                old_start_time REAL DEFAULT 0.0,
-                new_note_id TEXT,
-                new_note_title TEXT,
-                new_speaker TEXT,
-                new_start_time REAL DEFAULT 0.0,
-                status TEXT DEFAULT 'active',
-                created_at TEXT NOT NULL
-            )
-        """)
-        # Safe migration for intelligence_alerts
-        cursor = conn.execute("PRAGMA table_info(intelligence_alerts)")
-        existing_alert_cols = [c[1] for c in cursor.fetchall()]
-        required_alert_cols = {
-            "id": "TEXT",
-            "alert_type": "TEXT",
-            "severity": "TEXT DEFAULT 'medium'",
-            "title": "TEXT",
-            "explanation": "TEXT",
-            "old_note_id": "TEXT",
-            "old_note_title": "TEXT",
-            "old_speaker": "TEXT",
-            "old_start_time": "REAL DEFAULT 0.0",
-            "new_note_id": "TEXT",
-            "new_note_title": "TEXT",
-            "new_speaker": "TEXT",
-            "new_start_time": "REAL DEFAULT 0.0",
-            "status": "TEXT DEFAULT 'active'",
-            "created_at": "TEXT"
-        }
-        for col, defn in required_alert_cols.items():
-            if col not in existing_alert_cols:
-                try:
-                    conn.execute(f"ALTER TABLE intelligence_alerts ADD COLUMN {col} {defn}")
-                except Exception:
-                    pass
-
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_old_note_id ON intelligence_alerts(old_note_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_new_note_id ON intelligence_alerts(new_note_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_status ON intelligence_alerts(status)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_type ON intelligence_alerts(alert_type)")
+async def _set_rls_org(session: AsyncSession, org_id: str) -> None:
+    await session.execute(
+        text("SELECT set_config('app.current_org_id', :org_id, true)"),
+        {"org_id": str(org_id)},
+    )
 
 
-def save_note(note_id, title, transcript, created_at, summary="", action_items=None, audio_path="", utterances=None):
+async def init_db_async() -> None:
+    """Idempotently runs backend/schema.sql against Supabase PostgreSQL."""
+    raw_url = get_raw_postgres_url()
+    if not raw_url:
+        return
+    if not SCHEMA_PATH.exists():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_PATH}")
+
+    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    conn = await asyncpg.connect(raw_url, statement_cache_size=0)
+    try:
+        await conn.execute(schema_sql)
+    finally:
+        await conn.close()
+
+
+def init_db() -> None:
+    _run_sync(init_db_async())
+
+
+async def save_note_async(
+    note_id: str,
+    title: str,
+    transcript: str,
+    created_at: str,
+    summary: str = "",
+    action_items: Optional[List[Any]] = None,
+    audio_path: str = "",
+    utterances: Optional[List[Any]] = None,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
     if action_items is None:
         action_items = []
     action_items_str = json.dumps(action_items) if isinstance(action_items, (list, dict)) else str(action_items)
-    utterances_str = json.dumps(utterances) if isinstance(utterances, (list, dict)) else (str(utterances) if utterances is not None else "[]")
+    utterances_str = (
+        json.dumps(utterances)
+        if isinstance(utterances, (list, dict))
+        else (str(utterances) if utterances is not None else "[]")
+    )
 
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT OR REPLACE INTO notes
-            (id, title, transcript, created_at, summary, action_items, audio_path, utterances_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (note_id, title, transcript, created_at, summary, action_items_str, audio_path, utterances_str))
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            await session.execute(
+                text("""
+                    INSERT INTO notes
+                    (id, org_id, user_id, title, transcript, created_at, summary, action_items, audio_path, utterances_json)
+                    VALUES (:id, :org_id, :user_id, :title, :transcript, :created_at, :summary, :action_items, :audio_path, :utterances_json)
+                    ON CONFLICT (id) DO UPDATE SET
+                        org_id = EXCLUDED.org_id,
+                        user_id = EXCLUDED.user_id,
+                        title = EXCLUDED.title,
+                        transcript = EXCLUDED.transcript,
+                        created_at = EXCLUDED.created_at,
+                        summary = EXCLUDED.summary,
+                        action_items = EXCLUDED.action_items,
+                        audio_path = EXCLUDED.audio_path,
+                        utterances_json = EXCLUDED.utterances_json
+                """),
+                {
+                    "id": str(note_id),
+                    "org_id": str(org_id),
+                    "user_id": str(user_id),
+                    "title": str(title),
+                    "transcript": str(transcript),
+                    "created_at": str(created_at),
+                    "summary": str(summary or ""),
+                    "action_items": action_items_str,
+                    "audio_path": str(audio_path or ""),
+                    "utterances_json": utterances_str,
+                },
+            )
 
-    # Also automatically sync action_items/commitments into the commitments table
     if isinstance(action_items, list) and action_items:
-        sync_note_commitments(note_id, title, created_at, action_items)
+        await sync_note_commitments_async(
+            note_id,
+            title,
+            created_at,
+            action_items,
+            org_id=org_id,
+            user_id=user_id,
+        )
 
 
-def sync_note_commitments(note_id: str, note_title: str, created_at: str, items: list):
+def save_note(
+    note_id: str,
+    title: str,
+    transcript: str,
+    created_at: str,
+    summary: str = "",
+    action_items: Optional[List[Any]] = None,
+    audio_path: str = "",
+    utterances: Optional[List[Any]] = None,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
+    _run_sync(
+        save_note_async(
+            note_id,
+            title,
+            transcript,
+            created_at,
+            summary=summary,
+            action_items=action_items,
+            audio_path=audio_path,
+            utterances=utterances,
+            org_id=org_id,
+            user_id=user_id,
+        )
+    )
+
+
+async def sync_note_commitments_async(
+    note_id: str,
+    note_title: str,
+    created_at: str,
+    items: list,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
     """Saves or updates commitments and decisions extracted from a note."""
     records = []
     for itm in items:
         if isinstance(itm, str):
             records.append({
                 "id": str(uuid4()),
+                "org_id": str(org_id),
+                "user_id": str(user_id),
                 "note_id": str(note_id),
                 "note_title": str(note_title),
                 "owner": "Speaker 1",
@@ -165,12 +218,12 @@ def sync_note_commitments(note_id: str, note_title: str, created_at: str, items:
                 "status": "pending",
                 "speaker": "Speaker 1",
                 "start_time": 0.0,
-                "created_at": str(created_at)
+                "created_at": str(created_at),
             })
         elif isinstance(itm, dict):
             c_id = str(itm.get("id") or uuid4())
-            text = str(itm.get("task") or itm.get("text") or itm.get("commitment_text") or "").strip()
-            if not text:
+            c_text = str(itm.get("task") or itm.get("text") or itm.get("commitment_text") or "").strip()
+            if not c_text:
                 continue
             owner = str(itm.get("owner") or itm.get("speaker") or "Speaker 1")
             speaker = str(itm.get("speaker") or owner)
@@ -185,238 +238,445 @@ def sync_note_commitments(note_id: str, note_title: str, created_at: str, items:
 
             records.append({
                 "id": c_id,
+                "org_id": str(org_id),
+                "user_id": str(user_id),
                 "note_id": str(note_id),
                 "note_title": str(note_title),
                 "owner": owner,
-                "commitment_text": text,
+                "commitment_text": c_text,
                 "item_type": item_type,
                 "deadline": deadline,
                 "status": status,
                 "speaker": speaker,
                 "start_time": start_t,
-                "created_at": str(created_at)
+                "created_at": str(created_at),
             })
 
-    if records:
-        with get_connection() as conn:
+    if not records:
+        return
+
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
             for r in records:
-                conn.execute("""
-                    INSERT OR REPLACE INTO commitments
-                    (id, note_id, note_title, owner, commitment_text, item_type, deadline, status, speaker, start_time, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    r["id"], r["note_id"], r["note_title"], r["owner"],
-                    r["commitment_text"], r["item_type"], r["deadline"],
-                    r["status"], r["speaker"], r["start_time"], r["created_at"]
-                ))
+                await session.execute(
+                    text("""
+                        INSERT INTO commitments
+                        (id, org_id, user_id, note_id, note_title, owner, commitment_text, item_type, deadline, status, speaker, start_time, created_at)
+                        VALUES (:id, :org_id, :user_id, :note_id, :note_title, :owner, :commitment_text, :item_type, :deadline, :status, :speaker, :start_time, :created_at)
+                        ON CONFLICT (id) DO UPDATE SET
+                            org_id = EXCLUDED.org_id,
+                            user_id = EXCLUDED.user_id,
+                            note_id = EXCLUDED.note_id,
+                            note_title = EXCLUDED.note_title,
+                            owner = EXCLUDED.owner,
+                            commitment_text = EXCLUDED.commitment_text,
+                            item_type = EXCLUDED.item_type,
+                            deadline = EXCLUDED.deadline,
+                            status = EXCLUDED.status,
+                            speaker = EXCLUDED.speaker,
+                            start_time = EXCLUDED.start_time,
+                            created_at = EXCLUDED.created_at
+                    """),
+                    r,
+                )
 
 
-def get_commitments(status: str = None, owner: str = None, item_type: str = None, note_id: str = None):
-    """Retrieves commitments with optional filtering by status, owner, item_type, or note_id."""
-    query = "SELECT * FROM commitments WHERE 1=1"
-    params = []
+def sync_note_commitments(
+    note_id: str,
+    note_title: str,
+    created_at: str,
+    items: list,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
+    _run_sync(
+        sync_note_commitments_async(
+            note_id, note_title, created_at, items, org_id=org_id, user_id=user_id
+        )
+    )
+
+
+async def get_commitments_async(
+    status: Optional[str] = None,
+    owner: Optional[str] = None,
+    item_type: Optional[str] = None,
+    note_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    query = "SELECT * FROM commitments WHERE org_id = :org_id"
+    params: Dict[str, Any] = {"org_id": str(org_id)}
     if status and status.lower() != "all":
-        query += " AND LOWER(status) = ?"
-        params.append(status.lower())
+        query += " AND LOWER(status) = :status"
+        params["status"] = status.lower()
     if owner and owner.lower() != "all":
-        query += " AND LOWER(owner) = ?"
-        params.append(owner.lower())
+        query += " AND LOWER(owner) = :owner"
+        params["owner"] = owner.lower()
     if item_type and item_type.lower() != "all":
-        query += " AND LOWER(item_type) = ?"
-        params.append(item_type.lower())
+        query += " AND LOWER(item_type) = :item_type"
+        params["item_type"] = item_type.lower()
     if note_id:
-        query += " AND note_id = ?"
-        params.append(note_id)
-
+        query += " AND note_id = :note_id"
+        params["note_id"] = str(note_id)
     query += " ORDER BY created_at DESC"
-    with get_connection() as conn:
-        rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(text(query), params)
+            return [dict(r) for r in res.mappings().all()]
 
 
-def get_pending_commitments():
-    """Retrieves all currently pending commitments across past meetings."""
-    return get_commitments(status="pending")
+def get_commitments(
+    status: Optional[str] = None,
+    owner: Optional[str] = None,
+    item_type: Optional[str] = None,
+    note_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    return _run_sync(
+        get_commitments_async(
+            status=status, owner=owner, item_type=item_type, note_id=note_id, org_id=org_id
+        )
+    )
 
 
-def update_commitment_status(commitment_id: str, new_status: str):
-    """Updates the status of a commitment (e.g. 'pending', 'fulfilled', 'overdue')."""
+async def get_pending_commitments_async(org_id: str = DEFAULT_ORG_ID) -> List[Dict[str, Any]]:
+    return await get_commitments_async(status="pending", org_id=org_id)
+
+
+def get_pending_commitments(org_id: str = DEFAULT_ORG_ID) -> List[Dict[str, Any]]:
+    return _run_sync(get_pending_commitments_async(org_id=org_id))
+
+
+async def update_commitment_status_async(
+    commitment_id: str,
+    new_status: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
     clean_status = new_status.lower().strip()
-    with get_connection() as conn:
-        cursor = conn.execute("""
-            UPDATE commitments
-            SET status = ?
-            WHERE id = ?
-        """, (clean_status, commitment_id))
-        return cursor.rowcount > 0
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE commitments
+                    SET status = :status
+                    WHERE id = :id AND org_id = :org_id
+                """),
+                {"status": clean_status, "id": str(commitment_id), "org_id": str(org_id)},
+            )
+            return (res.rowcount or 0) > 0
 
 
-def delete_commitments_by_note_id(note_id: str):
-    """Deletes all commitments linked to a given note_id."""
-    with get_connection() as conn:
-        cursor = conn.execute("DELETE FROM commitments WHERE note_id = ?", (note_id,))
-        return cursor.rowcount
+def update_commitment_status(
+    commitment_id: str,
+    new_status: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    return _run_sync(update_commitment_status_async(commitment_id, new_status, org_id=org_id))
 
 
-def get_all_notes():
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT * FROM notes
-            ORDER BY created_at DESC
-        """).fetchall()
-
-        results = []
-        for row in rows:
-            d = dict(row)
-            try:
-                d["action_items"] = json.loads(d.get("action_items") or "[]")
-            except Exception:
-                d["action_items"] = []
-            try:
-                d["utterances"] = json.loads(d.get("utterances_json") or "[]")
-            except Exception:
-                d["utterances"] = []
-            results.append(d)
-        return results
+async def delete_commitments_by_note_id_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("DELETE FROM commitments WHERE note_id = :note_id AND org_id = :org_id"),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            return res.rowcount or 0
 
 
-def get_note_by_id(note_id: str):
-    """Retrieves a single note by its ID, parsing action_items and utterances."""
-    with get_connection() as conn:
-        row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        try:
-            d["action_items"] = json.loads(d.get("action_items") or "[]")
-        except Exception:
-            d["action_items"] = []
-        try:
-            d["utterances"] = json.loads(d.get("utterances_json") or "[]")
-        except Exception:
-            d["utterances"] = []
-        return d
+def delete_commitments_by_note_id(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
+    return _run_sync(delete_commitments_by_note_id_async(note_id, org_id=org_id))
 
 
-def delete_note(note_id):
+def _hydrate_note_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        d["action_items"] = json.loads(d.get("action_items") or "[]")
+    except Exception:
+        d["action_items"] = []
+    try:
+        d["utterances"] = json.loads(d.get("utterances_json") or "[]")
+    except Exception:
+        d["utterances"] = []
+    return d
+
+
+async def get_all_notes_async(org_id: str = DEFAULT_ORG_ID) -> List[Dict[str, Any]]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    SELECT * FROM notes
+                    WHERE org_id = :org_id
+                    ORDER BY created_at DESC
+                """),
+                {"org_id": str(org_id)},
+            )
+            return [_hydrate_note_row(dict(r)) for r in res.mappings().all()]
+
+
+def get_all_notes(org_id: str = DEFAULT_ORG_ID) -> List[Dict[str, Any]]:
+    return _run_sync(get_all_notes_async(org_id=org_id))
+
+
+async def get_note_by_id_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> Optional[Dict[str, Any]]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("SELECT * FROM notes WHERE id = :id AND org_id = :org_id"),
+                {"id": str(note_id), "org_id": str(org_id)},
+            )
+            row = res.mappings().first()
+            if not row:
+                return None
+            return _hydrate_note_row(dict(row))
+
+
+def get_note_by_id(note_id: str, org_id: str = DEFAULT_ORG_ID) -> Optional[Dict[str, Any]]:
+    return _run_sync(get_note_by_id_async(note_id, org_id=org_id))
+
+
+async def delete_note_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
     """
-    Deletes the note record from SQLite, deletes associated commitments,
-    AND deletes the physical audio file from disk.
-    Guarantees zero orphan audio files or records remain.
+    Deletes the note record, associated commitments, intelligence alerts,
+    and physical audio file for the given org_id (Zero-Orphan Storage).
     """
-    with get_connection() as conn:
-        row = conn.execute("""
-            SELECT audio_path FROM notes WHERE id = ?
-        """, (note_id,)).fetchone()
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            row_res = await session.execute(
+                text("SELECT audio_path FROM notes WHERE id = :id AND org_id = :org_id"),
+                {"id": str(note_id), "org_id": str(org_id)},
+            )
+            row = row_res.mappings().first()
+            if not row:
+                return False
 
-        audio_path = dict(row).get("audio_path") if row else ""
+            audio_path = row.get("audio_path") or ""
 
-        # 1. Delete associated commitments
-        conn.execute("DELETE FROM commitments WHERE note_id = ?", (note_id,))
+            await session.execute(
+                text("DELETE FROM commitments WHERE note_id = :note_id AND org_id = :org_id"),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            await session.execute(
+                text("""
+                    DELETE FROM intelligence_alerts
+                    WHERE org_id = :org_id AND (old_note_id = :note_id OR new_note_id = :note_id)
+                """),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            del_res = await session.execute(
+                text("DELETE FROM notes WHERE id = :id AND org_id = :org_id"),
+                {"id": str(note_id), "org_id": str(org_id)},
+            )
+            deleted = (del_res.rowcount or 0) > 0
 
-        # 2. Delete associated intelligence alerts (Zero-Orphan cleanup)
-        conn.execute("DELETE FROM intelligence_alerts WHERE old_note_id = ? OR new_note_id = ?", (note_id, note_id))
+    if deleted and audio_path and os.path.exists(audio_path):
+        try:
+            os.remove(audio_path)
+        except Exception:
+            pass
 
-        # 3. Delete note record
-        cursor = conn.execute("""
-            DELETE FROM notes
-            WHERE id = ?
-        """, (note_id,))
-        deleted = cursor.rowcount > 0
+    return deleted
 
-        # 4. Physical file cleanup
-        if deleted and audio_path and os.path.exists(audio_path):
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
 
-        return deleted
+def delete_note(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
+    return _run_sync(delete_note_async(note_id, org_id=org_id))
 
 
 # ---------------------------------------------------------------------------
 # Cross-Meeting Intelligence Alerts Database Operations
 # ---------------------------------------------------------------------------
 
-def save_intelligence_alert(alert: dict) -> str:
-    """Saves a single cross-meeting intelligence alert to SQLite."""
+async def save_intelligence_alert_async(
+    alert: dict,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> str:
     alert_id = str(alert.get("id") or uuid4())
     created_at = str(alert.get("created_at") or datetime.now(timezone.utc).isoformat())
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT OR REPLACE INTO intelligence_alerts
-            (id, alert_type, severity, title, explanation,
-             old_note_id, old_note_title, old_speaker, old_start_time,
-             new_note_id, new_note_title, new_speaker, new_start_time,
-             status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            alert_id,
-            str(alert.get("alert_type") or "contradiction"),
-            str(alert.get("severity") or "medium"),
-            str(alert.get("title") or "Cross-Meeting Alert"),
-            str(alert.get("explanation") or ""),
-            str(alert.get("old_note_id") or ""),
-            str(alert.get("old_note_title") or ""),
-            str(alert.get("old_speaker") or "Speaker 1"),
-            float(alert.get("old_start_time") or 0.0),
-            str(alert.get("new_note_id") or ""),
-            str(alert.get("new_note_title") or ""),
-            str(alert.get("new_speaker") or "Speaker 1"),
-            float(alert.get("new_start_time") or 0.0),
-            str(alert.get("status") or "active").lower(),
-            created_at
-        ))
+
+    params = {
+        "id": alert_id,
+        "org_id": str(org_id),
+        "user_id": str(user_id),
+        "alert_type": str(alert.get("alert_type") or "contradiction"),
+        "severity": str(alert.get("severity") or "medium"),
+        "title": str(alert.get("title") or "Cross-Meeting Alert"),
+        "explanation": str(alert.get("explanation") or ""),
+        "old_note_id": str(alert.get("old_note_id") or ""),
+        "old_note_title": str(alert.get("old_note_title") or ""),
+        "old_speaker": str(alert.get("old_speaker") or "Speaker 1"),
+        "old_start_time": float(alert.get("old_start_time") or 0.0),
+        "new_note_id": str(alert.get("new_note_id") or ""),
+        "new_note_title": str(alert.get("new_note_title") or ""),
+        "new_speaker": str(alert.get("new_speaker") or "Speaker 1"),
+        "new_start_time": float(alert.get("new_start_time") or 0.0),
+        "status": str(alert.get("status") or "active").lower(),
+        "created_at": created_at,
+    }
+
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            await session.execute(
+                text("""
+                    INSERT INTO intelligence_alerts
+                    (id, org_id, user_id, alert_type, severity, title, explanation,
+                     old_note_id, old_note_title, old_speaker, old_start_time,
+                     new_note_id, new_note_title, new_speaker, new_start_time,
+                     status, created_at)
+                    VALUES
+                    (:id, :org_id, :user_id, :alert_type, :severity, :title, :explanation,
+                     :old_note_id, :old_note_title, :old_speaker, :old_start_time,
+                     :new_note_id, :new_note_title, :new_speaker, :new_start_time,
+                     :status, :created_at)
+                    ON CONFLICT (id) DO UPDATE SET
+                        org_id = EXCLUDED.org_id,
+                        user_id = EXCLUDED.user_id,
+                        alert_type = EXCLUDED.alert_type,
+                        severity = EXCLUDED.severity,
+                        title = EXCLUDED.title,
+                        explanation = EXCLUDED.explanation,
+                        old_note_id = EXCLUDED.old_note_id,
+                        old_note_title = EXCLUDED.old_note_title,
+                        old_speaker = EXCLUDED.old_speaker,
+                        old_start_time = EXCLUDED.old_start_time,
+                        new_note_id = EXCLUDED.new_note_id,
+                        new_note_title = EXCLUDED.new_note_title,
+                        new_speaker = EXCLUDED.new_speaker,
+                        new_start_time = EXCLUDED.new_start_time,
+                        status = EXCLUDED.status,
+                        created_at = EXCLUDED.created_at
+                """),
+                params,
+            )
     return alert_id
 
 
-def save_intelligence_alerts(alerts: list) -> list:
-    """Saves a list of intelligence alerts to SQLite."""
+def save_intelligence_alert(
+    alert: dict,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> str:
+    return _run_sync(save_intelligence_alert_async(alert, org_id=org_id, user_id=user_id))
+
+
+async def save_intelligence_alerts_async(
+    alerts: list,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> List[str]:
     saved_ids = []
     for a in alerts:
         if isinstance(a, dict):
-            saved_ids.append(save_intelligence_alert(a))
+            saved_ids.append(await save_intelligence_alert_async(a, org_id=org_id, user_id=user_id))
     return saved_ids
 
 
-def get_intelligence_alerts(status: str = None, alert_type: str = None, note_id: str = None):
-    """Retrieves intelligence alerts with optional status, alert_type, and note_id filtering."""
-    query = "SELECT * FROM intelligence_alerts WHERE 1=1"
-    params = []
+def save_intelligence_alerts(
+    alerts: list,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> List[str]:
+    return _run_sync(save_intelligence_alerts_async(alerts, org_id=org_id, user_id=user_id))
+
+
+async def get_intelligence_alerts_async(
+    status: Optional[str] = None,
+    alert_type: Optional[str] = None,
+    note_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    query = "SELECT * FROM intelligence_alerts WHERE org_id = :org_id"
+    params: Dict[str, Any] = {"org_id": str(org_id)}
     if status and status.lower() != "all":
-        query += " AND LOWER(status) = ?"
-        params.append(status.lower())
+        query += " AND LOWER(status) = :status"
+        params["status"] = status.lower()
     if alert_type and alert_type.lower() != "all":
-        query += " AND LOWER(alert_type) = ?"
-        params.append(alert_type.lower())
+        query += " AND LOWER(alert_type) = :alert_type"
+        params["alert_type"] = alert_type.lower()
     if note_id:
-        query += " AND (old_note_id = ? OR new_note_id = ?)"
-        params.extend([note_id, note_id])
-
+        query += " AND (old_note_id = :note_id OR new_note_id = :note_id)"
+        params["note_id"] = str(note_id)
     query += " ORDER BY created_at DESC"
-    with get_connection() as conn:
-        rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(text(query), params)
+            return [dict(r) for r in res.mappings().all()]
 
 
-def update_alert_status(alert_id: str, new_status: str):
-    """Updates the status of an intelligence alert ('active' or 'resolved')."""
-    with get_connection() as conn:
-        cursor = conn.execute("""
-            UPDATE intelligence_alerts
-            SET status = ?
-            WHERE id = ?
-        """, (new_status.lower(), alert_id))
-        return cursor.rowcount > 0
+def get_intelligence_alerts(
+    status: Optional[str] = None,
+    alert_type: Optional[str] = None,
+    note_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    return _run_sync(
+        get_intelligence_alerts_async(
+            status=status, alert_type=alert_type, note_id=note_id, org_id=org_id
+        )
+    )
 
 
-def delete_alerts_by_note_id(note_id: str):
-    """Deletes all intelligence alerts linked to a note."""
-    with get_connection() as conn:
-        cursor = conn.execute("""
-            DELETE FROM intelligence_alerts
-            WHERE old_note_id = ? OR new_note_id = ?
-        """, (note_id, note_id))
-        return cursor.rowcount
+async def update_alert_status_async(
+    alert_id: str,
+    new_status: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE intelligence_alerts
+                    SET status = :status
+                    WHERE id = :id AND org_id = :org_id
+                """),
+                {"status": new_status.lower(), "id": str(alert_id), "org_id": str(org_id)},
+            )
+            return (res.rowcount or 0) > 0
 
 
+def update_alert_status(
+    alert_id: str,
+    new_status: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    return _run_sync(update_alert_status_async(alert_id, new_status, org_id=org_id))
+
+
+async def delete_alerts_by_note_id_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    DELETE FROM intelligence_alerts
+                    WHERE org_id = :org_id AND (old_note_id = :note_id OR new_note_id = :note_id)
+                """),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            return res.rowcount or 0
+
+
+def delete_alerts_by_note_id(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
+    return _run_sync(delete_alerts_by_note_id_async(note_id, org_id=org_id))

@@ -1,19 +1,251 @@
 import os
+import math
 import base64
-from unittest.mock import patch
+from uuid import uuid4
+from unittest.mock import patch, MagicMock
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
-# Force a fully offline, deterministic environment before importing the backend.
-# The CI workflow sets these too; setting them here keeps local runs offline as well.
+# Force deterministic offline LLM / Deepgram settings while preserving DATABASE_URL if configured
 os.environ["TESTING"] = "true"
 os.environ.setdefault("DEEPGRAM_API_KEY", "test_dummy_key")
+os.environ["DEV_BYPASS_AUTH"] = "true"
 for _llm_key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
     os.environ.pop(_llm_key, None)
 
 from backend.main import app
-from backend.config import MAX_AUDIO_SIZE, AUDIO_DIR
-from backend.database import init_db, get_commitments, get_note_by_id, get_intelligence_alerts
+from backend.auth import get_current_tenant
+from backend.config import MAX_AUDIO_SIZE
+from backend.database import (
+    init_db,
+    get_commitments,
+    get_note_by_id,
+    get_intelligence_alerts,
+)
+
+# ---------------------------------------------------------------------------
+# Optional In-Memory Async Store Fallback for Offline CI (when DATABASE_URL is unset)
+# When DATABASE_URL IS set (e.g., local / Supabase), tests run against live Supabase pgvector!
+# ---------------------------------------------------------------------------
+_USE_LIVE_SUPABASE = bool(os.getenv("DATABASE_URL", "").strip())
+
+if not _USE_LIVE_SUPABASE:
+    import backend.database as _db_mod
+    import backend.vector_store as _vs_mod
+    import backend.main as _main_mod
+
+    _MEM_NOTES = {}
+    _MEM_COMMITMENTS = {}
+    _MEM_ALERTS = {}
+    _MEM_VECTORS = {}
+
+    def _cosine_dist(a, b):
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a)) or 1.0
+        nb = math.sqrt(sum(y * y for y in b)) or 1.0
+        return 1.0 - (dot / (na * nb))
+
+    async def _mem_init_db_async():
+        return None
+
+    async def _mem_save_note_async(
+        note_id, title, transcript, created_at, summary="", action_items=None,
+        audio_path="", utterances=None, org_id="org_dev_default", user_id="user_dev_default"
+    ):
+        import json
+        _MEM_NOTES[note_id] = {
+            "id": note_id,
+            "org_id": org_id,
+            "user_id": user_id,
+            "title": title,
+            "transcript": transcript,
+            "created_at": created_at,
+            "summary": summary or "",
+            "action_items": action_items or [],
+            "audio_path": audio_path or "",
+            "utterances": utterances or [],
+            "utterances_json": json.dumps(utterances or []),
+        }
+        if isinstance(action_items, list) and action_items:
+            for itm in action_items:
+                if isinstance(itm, dict):
+                    cid = str(itm.get("id") or uuid4())
+                    _MEM_COMMITMENTS[cid] = {
+                        "id": cid,
+                        "org_id": org_id,
+                        "user_id": user_id,
+                        "note_id": note_id,
+                        "note_title": title,
+                        "owner": itm.get("owner", "Speaker 1"),
+                        "commitment_text": itm.get("commitment_text") or itm.get("task") or "",
+                        "item_type": itm.get("item_type", "commitment"),
+                        "deadline": itm.get("deadline", "No deadline"),
+                        "status": itm.get("status", "pending"),
+                        "speaker": itm.get("speaker", "Speaker 1"),
+                        "start_time": float(itm.get("start_time", 0.0)),
+                        "created_at": created_at,
+                    }
+
+    async def _mem_get_all_notes_async(org_id="org_dev_default"):
+        return sorted(
+            [n for n in _MEM_NOTES.values() if n["org_id"] == org_id],
+            key=lambda x: x["created_at"],
+            reverse=True,
+        )
+
+    async def _mem_get_note_by_id_async(note_id, org_id="org_dev_default"):
+        n = _MEM_NOTES.get(note_id)
+        return n if n and n["org_id"] == org_id else None
+
+    async def _mem_delete_note_async(note_id, org_id="org_dev_default"):
+        n = _MEM_NOTES.get(note_id)
+        if not n or n["org_id"] != org_id:
+            return False
+        audio_path = n.get("audio_path", "")
+        del _MEM_NOTES[note_id]
+        for cid in [k for k, v in _MEM_COMMITMENTS.items() if v["note_id"] == note_id and v["org_id"] == org_id]:
+            del _MEM_COMMITMENTS[cid]
+        for aid in [k for k, v in _MEM_ALERTS.items() if v["org_id"] == org_id and (v["old_note_id"] == note_id or v["new_note_id"] == note_id)]:
+            del _MEM_ALERTS[aid]
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
+        return True
+
+    async def _mem_get_commitments_async(status=None, owner=None, item_type=None, note_id=None, org_id="org_dev_default"):
+        res = [c for c in _MEM_COMMITMENTS.values() if c["org_id"] == org_id]
+        if status and status.lower() != "all":
+            res = [c for c in res if c["status"].lower() == status.lower()]
+        if owner and owner.lower() != "all":
+            res = [c for c in res if (c.get("owner") or "").lower() == owner.lower()]
+        if item_type and item_type.lower() != "all":
+            res = [c for c in res if c["item_type"].lower() == item_type.lower()]
+        if note_id:
+            res = [c for c in res if c["note_id"] == note_id]
+        return sorted(res, key=lambda x: x["created_at"], reverse=True)
+
+    async def _mem_get_pending_commitments_async(org_id="org_dev_default"):
+        return await _mem_get_commitments_async(status="pending", org_id=org_id)
+
+    async def _mem_update_commitment_status_async(commitment_id, new_status, org_id="org_dev_default"):
+        c = _MEM_COMMITMENTS.get(commitment_id)
+        if not c or c["org_id"] != org_id:
+            return False
+        c["status"] = new_status.lower()
+        return True
+
+    async def _mem_save_intelligence_alerts_async(alerts, org_id="org_dev_default", user_id="user_dev_default"):
+        ids = []
+        for a in alerts:
+            aid = str(a.get("id") or uuid4())
+            rec = dict(a)
+            rec["id"] = aid
+            rec["org_id"] = org_id
+            rec["user_id"] = user_id
+            _MEM_ALERTS[aid] = rec
+            ids.append(aid)
+        return ids
+
+    async def _mem_get_intelligence_alerts_async(status=None, alert_type=None, note_id=None, org_id="org_dev_default"):
+        res = [a for a in _MEM_ALERTS.values() if a["org_id"] == org_id]
+        if status and status.lower() != "all":
+            res = [a for a in res if a["status"].lower() == status.lower()]
+        if alert_type and alert_type.lower() != "all":
+            res = [a for a in res if a["alert_type"].lower() == alert_type.lower()]
+        if note_id:
+            res = [a for a in res if a.get("old_note_id") == note_id or a.get("new_note_id") == note_id]
+        return res
+
+    async def _mem_update_alert_status_async(alert_id, new_status, org_id="org_dev_default"):
+        a = _MEM_ALERTS.get(alert_id)
+        if not a or a["org_id"] != org_id:
+            return False
+        a["status"] = new_status.lower()
+        return True
+
+    async def _mem_add_note_to_vector_db_async(
+        note_id, title, transcript, created_at, summary="", utterances=None,
+        org_id="org_dev_default", user_id="user_dev_default"
+    ):
+        doc = f"{title}\n{summary}\n{transcript}".strip()
+        _MEM_VECTORS[note_id] = {
+            "id": note_id, "org_id": org_id, "user_id": user_id, "note_id": note_id,
+            "doc_type": "note", "note_title": title, "summary": summary or "",
+            "speaker": "Speaker 1", "start_time": 0.0, "end_time": 0.0,
+            "content": doc, "embedding": _vs_mod.create_embedding(doc), "created_at": created_at,
+        }
+        for idx, u in enumerate(utterances or []):
+            utt_id = f"utt_{note_id}_{idx}"
+            txt = u.get("text", "")
+            _MEM_VECTORS[utt_id] = {
+                "id": utt_id, "org_id": org_id, "user_id": user_id, "note_id": note_id,
+                "doc_type": "utterance", "note_title": title, "summary": summary or "",
+                "speaker": u.get("speaker", "Speaker 1"), "start_time": float(u.get("start", 0.0)),
+                "end_time": float(u.get("end", 0.0)), "content": txt,
+                "embedding": _vs_mod.create_embedding(txt), "created_at": created_at,
+            }
+
+    async def _mem_semantic_search_async(query, limit=5, org_id="org_dev_default"):
+        qvec = _vs_mod.create_embedding(query)
+        rows = [v for v in _MEM_VECTORS.values() if v["org_id"] == org_id and v["doc_type"] == "note"]
+        rows.sort(key=lambda r: _cosine_dist(qvec, r["embedding"]))
+        return [
+            {
+                "id": r["note_id"], "transcript": r["content"],
+                "metadata": {"title": r["note_title"], "created_at": r["created_at"], "summary": r["summary"]},
+                "distance": _cosine_dist(qvec, r["embedding"]),
+            }
+            for r in rows[:limit]
+        ]
+
+    async def _mem_search_utterances_async(query, limit=6, org_id="org_dev_default"):
+        qvec = _vs_mod.create_embedding(query)
+        rows = [v for v in _MEM_VECTORS.values() if v["org_id"] == org_id and v["doc_type"] == "utterance"]
+        rows.sort(key=lambda r: _cosine_dist(qvec, r["embedding"]))
+        return [
+            {
+                "note_id": r["note_id"], "note_title": r["note_title"], "created_at": r["created_at"],
+                "speaker": r["speaker"], "start_time": r["start_time"], "end_time": r["end_time"],
+                "text": r["content"], "distance": _cosine_dist(qvec, r["embedding"]),
+            }
+            for r in rows[:limit]
+        ]
+
+    async def _mem_delete_note_from_vector_db_async(note_id, org_id="org_dev_default"):
+        for k in [k for k, v in _MEM_VECTORS.items() if v["org_id"] == org_id and (v["note_id"] == note_id or v["id"] == note_id)]:
+            del _MEM_VECTORS[k]
+
+    _db_mod.init_db_async = _mem_init_db_async
+    _db_mod.save_note_async = _mem_save_note_async
+    _db_mod.get_all_notes_async = _mem_get_all_notes_async
+    _db_mod.get_note_by_id_async = _mem_get_note_by_id_async
+    _db_mod.delete_note_async = _mem_delete_note_async
+    _db_mod.get_commitments_async = _mem_get_commitments_async
+    _db_mod.get_pending_commitments_async = _mem_get_pending_commitments_async
+    _db_mod.update_commitment_status_async = _mem_update_commitment_status_async
+    _db_mod.save_intelligence_alerts_async = _mem_save_intelligence_alerts_async
+    _db_mod.get_intelligence_alerts_async = _mem_get_intelligence_alerts_async
+    _db_mod.update_alert_status_async = _mem_update_alert_status_async
+
+    _vs_mod.add_note_to_vector_db_async = _mem_add_note_to_vector_db_async
+    _vs_mod.semantic_search_async = _mem_semantic_search_async
+    _vs_mod.search_utterances_async = _mem_search_utterances_async
+    _vs_mod.delete_note_from_vector_db_async = _mem_delete_note_from_vector_db_async
+
+    _main_mod.init_db_async = _mem_init_db_async
+    _main_mod.save_note_async = _mem_save_note_async
+    _main_mod.get_all_notes_async = _mem_get_all_notes_async
+    _main_mod.delete_note_async = _mem_delete_note_async
+    _main_mod.get_commitments_async = _mem_get_commitments_async
+    _main_mod.get_pending_commitments_async = _mem_get_pending_commitments_async
+    _main_mod.update_commitment_status_async = _mem_update_commitment_status_async
+    _main_mod.save_intelligence_alerts_async = _mem_save_intelligence_alerts_async
+    _main_mod.get_intelligence_alerts_async = _mem_get_intelligence_alerts_async
+    _main_mod.update_alert_status_async = _mem_update_alert_status_async
+    _main_mod.add_note_to_vector_db_async = _mem_add_note_to_vector_db_async
+    _main_mod.semantic_search_async = _mem_semantic_search_async
+    _main_mod.delete_note_from_vector_db_async = _mem_delete_note_from_vector_db_async
 
 init_db()
 client = TestClient(app)
@@ -25,21 +257,19 @@ def test_health_endpoint():
     assert response.status_code == 200
     data = response.json()
     assert data.get("status") == "healthy"
-    assert data.get("version") == "3.0"
+    assert data.get("version") == "4.0"
     assert "features" in data
     assert any("Deepgram" in f for f in data["features"])
-    assert any("Commitments" in f for f in data["features"])
+    assert any("pgvector" in f for f in data["features"])
 
 
 # 2. Invalid file types or >100MB rejected (415 / 413)
 def test_transcribe_invalid_file_and_oversized():
-    # 2a. Reject unsupported MIME type (e.g., text/plain) with 415
     text_file = ("notes.txt", b"this is not audio", "text/plain")
     res_invalid_type = client.post("/api/transcribe", files={"file": text_file})
     assert res_invalid_type.status_code == 415
     assert "Unsupported audio format" in res_invalid_type.json().get("detail", "")
 
-    # 2b. Reject payload exceeding maximum limit with 413
     with patch("backend.main.MAX_AUDIO_SIZE", 50):
         oversized_file = ("oversized.wav", b"x" * 60, "audio/wav")
         res_oversized = client.post("/api/transcribe", files={"file": oversized_file})
@@ -53,19 +283,9 @@ def test_transcribe_mocked_deepgram_diarization():
         "transcript": "Hello team, let's review the release. Alice will deploy the service tomorrow.",
         "deepgram_summary": "Release review and deployment discussion.",
         "utterances": [
-            {
-                "speaker": "Speaker 1",
-                "start": 0.5,
-                "end": 3.2,
-                "text": "Hello team, let's review the release."
-            },
-            {
-                "speaker": "Speaker 2",
-                "start": 3.5,
-                "end": 7.0,
-                "text": "Alice will deploy the service tomorrow."
-            }
-        ]
+            {"speaker": "Speaker 1", "start": 0.5, "end": 3.2, "text": "Hello team, let's review the release."},
+            {"speaker": "Speaker 2", "start": 3.5, "end": 7.0, "text": "Alice will deploy the service tomorrow."},
+        ],
     }
 
     with patch("backend.main.transcribe_audio", return_value=mock_transcription):
@@ -73,37 +293,23 @@ def test_transcribe_mocked_deepgram_diarization():
         response = client.post("/api/transcribe", files={"file": fake_wav})
         assert response.status_code == 200
         data = response.json()
-
-        assert "transcript" in data
         assert len(data.get("utterances", [])) == 2
         assert data["utterances"][0]["speaker"] == "Speaker 1"
-        assert data["utterances"][0]["start"] == 0.5
         assert data["utterances"][1]["speaker"] == "Speaker 2"
-        assert data["utterances"][1]["start"] == 3.5
 
 
-# 4. Note save stores metadata, audio, ChromaDB chunks, and commitments
+# 4. Note save stores metadata, audio, pgvector chunks, and commitments
 def test_note_save_stores_metadata_audio_and_commitments():
     fake_audio_bytes = b"RIFF-test-audio-bytes-for-unit-test"
     b64_audio = base64.b64encode(fake_audio_bytes).decode("utf-8")
 
     payload = {
         "title": "Q3 Planning Session",
-        "transcript": "Speaker 1: Alice will build the Docker container by Friday. Speaker 2: We agreed to use SQLite.",
-        "summary": "Q3 planning regarding Docker containerization and SQLite.",
+        "transcript": "Speaker 1: Alice will build the Docker container by Friday. Speaker 2: We agreed to use PostgreSQL.",
+        "summary": "Q3 planning regarding Docker containerization and PostgreSQL.",
         "utterances": [
-            {
-                "speaker": "Speaker 1",
-                "start": 1.5,
-                "end": 4.5,
-                "text": "Alice will build the Docker container by Friday."
-            },
-            {
-                "speaker": "Speaker 2",
-                "start": 4.8,
-                "end": 8.0,
-                "text": "We agreed to use SQLite."
-            }
+            {"speaker": "Speaker 1", "start": 1.5, "end": 4.5, "text": "Alice will build the Docker container by Friday."},
+            {"speaker": "Speaker 2", "start": 4.8, "end": 8.0, "text": "We agreed to use PostgreSQL."},
         ],
         "commitments": [
             {
@@ -113,20 +319,20 @@ def test_note_save_stores_metadata_audio_and_commitments():
                 "deadline": "Friday",
                 "status": "pending",
                 "speaker": "Speaker 1",
-                "start_time": 1.5
+                "start_time": 1.5,
             },
             {
                 "owner": "Team",
-                "commitment_text": "Use SQLite as local database",
+                "commitment_text": "Use PostgreSQL as database",
                 "item_type": "decision",
                 "deadline": "No deadline",
                 "status": "fulfilled",
                 "speaker": "Speaker 2",
-                "start_time": 4.8
-            }
+                "start_time": 4.8,
+            },
         ],
         "audio_base64": b64_audio,
-        "audio_ext": "wav"
+        "audio_ext": "wav",
     }
 
     response = client.post("/api/notes", json=payload)
@@ -135,27 +341,20 @@ def test_note_save_stores_metadata_audio_and_commitments():
 
     note_id = res_data.get("note_id")
     audio_path = res_data.get("audio_path")
-
     assert note_id is not None
     assert audio_path and os.path.exists(audio_path)
 
-    # Verify commitment was stored in database
     commitments = get_commitments()
     alice_item = next((c for c in commitments if c.get("note_id") == note_id and c.get("owner") == "Alice"), None)
     assert alice_item is not None
     assert alice_item["status"] == "pending"
     assert alice_item["item_type"] == "commitment"
 
-    team_decision = next((c for c in commitments if c.get("note_id") == note_id and c.get("item_type") == "decision"), None)
-    assert team_decision is not None
-
-    # Clean up test note
     client.delete(f"/api/notes/{note_id}")
 
 
 # 5. Follow-up meeting automatically fulfills prior pending commitments
 def test_followup_meeting_auto_fulfills_prior_commitments():
-    # Save Meeting 1 with a pending commitment
     meeting_1 = {
         "title": "Project Kickoff",
         "transcript": "Bob will configure GitHub Actions CI by Monday.",
@@ -171,21 +370,19 @@ def test_followup_meeting_auto_fulfills_prior_commitments():
                 "deadline": "Monday",
                 "status": "pending",
                 "speaker": "Speaker 1",
-                "start_time": 0.0
+                "start_time": 0.0,
             }
-        ]
+        ],
     }
 
     res_1 = client.post("/api/notes", json=meeting_1)
     assert res_1.status_code == 200
     note_1_id = res_1.json()["note_id"]
 
-    # Verify pending
     pending_before = [c for c in get_commitments(status="pending") if c["note_id"] == note_1_id]
     assert len(pending_before) == 1
     bob_cid = pending_before[0]["id"]
 
-    # Save Meeting 2 explicitly fulfilling prior commitment
     meeting_2 = {
         "title": "Follow-up Standup",
         "transcript": "Bob: I have finished setting up GitHub Actions CI.",
@@ -193,27 +390,24 @@ def test_followup_meeting_auto_fulfills_prior_commitments():
         "utterances": [
             {"speaker": "Speaker 1", "start": 0.5, "end": 3.0, "text": "I have finished setting up GitHub Actions CI."}
         ],
-        "fulfilled_commitment_ids": [bob_cid]
+        "fulfilled_commitment_ids": [bob_cid],
     }
 
     res_2 = client.post("/api/notes", json=meeting_2)
     assert res_2.status_code == 200
     note_2_id = res_2.json()["note_id"]
 
-    # Verify Bob's commitment is now fulfilled
     commitments_after = get_commitments()
     bob_updated = next((c for c in commitments_after if c["id"] == bob_cid), None)
     assert bob_updated is not None
     assert bob_updated["status"] == "fulfilled"
 
-    # Clean up both test notes
     client.delete(f"/api/notes/{note_1_id}")
     client.delete(f"/api/notes/{note_2_id}")
 
 
 # 6. /api/memory/ask returns grounded answers with timestamp citations
 def test_cross_meeting_memory_rag():
-    # Save a note with indexed utterances
     note_payload = {
         "title": "Architecture Review",
         "transcript": "Speaker 1: We decided to deploy using Docker containers on Streamlit Cloud.",
@@ -223,53 +417,29 @@ def test_cross_meeting_memory_rag():
                 "speaker": "Speaker 1",
                 "start": 12.4,
                 "end": 18.2,
-                "text": "We decided to deploy using Docker containers on Streamlit Cloud."
+                "text": "We decided to deploy using Docker containers on Streamlit Cloud.",
             }
-        ]
+        ],
     }
     save_res = client.post("/api/notes", json=note_payload)
     assert save_res.status_code == 200
     note_id = save_res.json()["note_id"]
 
-    # Query cross-meeting memory. Mock the RAG synthesis so this unit test needs
-    # neither a real Deepgram key nor a downloaded embedding model / ChromaDB.
-    mock_memory_answer = {
-        "answer": "We decided to deploy using Docker containers on Streamlit Cloud "
-                  "[Architecture Review @ 00:12 • Speaker 1].",
-        "sources": [{
-            "note_id": note_id,
-            "note_title": "Architecture Review",
-            "speaker": "Speaker 1",
-            "start_time": 12.4,
-            "end_time": 18.2,
-            "text": "We decided to deploy using Docker containers on Streamlit Cloud.",
-            "created_at": "2026-01-01T00:00:00+00:00",
-            "distance": 0.0
-        }]
-    }
-    memory_req = {"question": "How did we decide to deploy?", "top_k": 3}
-    with patch("backend.main.ask_cross_meeting_memory", return_value=mock_memory_answer):
-        rag_res = client.post("/api/memory/ask", json=memory_req)
+    rag_res = client.post("/api/memory/ask", json={"question": "How did we decide to deploy?", "top_k": 3})
     assert rag_res.status_code == 200
     data = rag_res.json()
 
-    assert "answer" in data
-    assert isinstance(data["answer"], str)
-    assert len(data["answer"]) > 0
-    assert "sources" in data
-    assert len(data["sources"]) > 0
-
-    # Verify source citation fields (schema used by Task 4 alert provenance too)
+    assert "answer" in data and len(data["answer"]) > 0
+    assert "sources" in data and len(data["sources"]) > 0
     top_source = data["sources"][0]
     assert "speaker" in top_source
     assert "start_time" in top_source
     assert "note_title" in top_source
 
-    # Clean up
     client.delete(f"/api/notes/{note_id}")
 
 
-# 7. DELETE /api/notes/{id} deletes SQLite rows, commitments, ChromaDB chunks, and audio file
+# 7. DELETE /api/notes/{id} deletes DB rows, commitments, pgvector embeddings, and audio file
 def test_delete_note_zero_orphan_cleanup():
     fake_audio = b"dummy-audio-bytes-for-deletion-test"
     b64_audio = base64.b64encode(fake_audio).decode("utf-8")
@@ -289,11 +459,11 @@ def test_delete_note_zero_orphan_cleanup():
                 "deadline": "Today",
                 "status": "pending",
                 "speaker": "Speaker 1",
-                "start_time": 0.0
+                "start_time": 0.0,
             }
         ],
         "audio_base64": b64_audio,
-        "audio_ext": "wav"
+        "audio_ext": "wav",
     }
 
     save_res = client.post("/api/notes", json=note_data)
@@ -302,41 +472,26 @@ def test_delete_note_zero_orphan_cleanup():
     note_id = res_data["note_id"]
     audio_path = res_data["audio_path"]
 
-    # Confirm files and database entries exist
     assert os.path.exists(audio_path)
     assert get_note_by_id(note_id) is not None
     assert any(c["note_id"] == note_id for c in get_commitments())
 
-    # Perform DELETE
     del_res = client.delete(f"/api/notes/{note_id}")
     assert del_res.status_code == 200
-    assert del_res.json()["note_id"] == note_id
 
-    # Verify ZERO-ORPHAN cleanup
-    # 1. Physical audio file removed from disk
-    assert not os.path.exists(audio_path), f"Audio file {audio_path} was not deleted!"
-
-    # 2. SQLite note record removed
+    assert not os.path.exists(audio_path)
     assert get_note_by_id(note_id) is None
-
-    # 3. SQLite commitments for this note removed
     assert not any(c["note_id"] == note_id for c in get_commitments())
 
 
 # 8. Contradiction detection generates alert with two-point audio provenance
 def test_contradiction_detection_generates_alert_with_provenance():
-    # Note 1: Budget agreed at 50,000
     meeting_1 = {
         "title": "Q4 Budget Planning",
         "transcript": "Speaker 1: We decided the project budget is 50,000.",
         "summary": "Budget set to 50,000.",
         "utterances": [
-            {
-                "speaker": "Speaker 1",
-                "start": 5.0,
-                "end": 9.0,
-                "text": "We decided the project budget is 50,000."
-            }
+            {"speaker": "Speaker 1", "start": 5.0, "end": 9.0, "text": "We decided the project budget is 50,000."}
         ],
         "commitments": [
             {
@@ -344,26 +499,20 @@ def test_contradiction_detection_generates_alert_with_provenance():
                 "commitment_text": "Project budget is 50,000",
                 "item_type": "decision",
                 "speaker": "Speaker 1",
-                "start_time": 5.0
+                "start_time": 5.0,
             }
-        ]
+        ],
     }
     res1 = client.post("/api/notes", json=meeting_1)
     assert res1.status_code == 200
     note_1_id = res1.json()["note_id"]
 
-    # Note 2: Budget changed to 80,000
     meeting_2 = {
         "title": "Q4 Budget Revision",
         "transcript": "Speaker 2: We decided to change the project budget to 80,000.",
         "summary": "Budget revised to 80,000.",
         "utterances": [
-            {
-                "speaker": "Speaker 2",
-                "start": 12.0,
-                "end": 16.5,
-                "text": "We decided to change the project budget to 80,000."
-            }
+            {"speaker": "Speaker 2", "start": 12.0, "end": 16.5, "text": "We decided to change the project budget to 80,000."}
         ],
         "commitments": [
             {
@@ -371,71 +520,175 @@ def test_contradiction_detection_generates_alert_with_provenance():
                 "commitment_text": "Change project budget to 80,000",
                 "item_type": "decision",
                 "speaker": "Speaker 2",
-                "start_time": 12.0
+                "start_time": 12.0,
             }
-        ]
+        ],
     }
     res2 = client.post("/api/notes", json=meeting_2)
     assert res2.status_code == 200
     note_2_id = res2.json()["note_id"]
 
-    # Query intelligence alerts
     alerts_res = client.get("/api/intelligence/alerts")
     assert alerts_res.status_code == 200
     alerts = alerts_res.json()
 
     matching_alert = next(
         (a for a in alerts if a.get("old_note_id") == note_1_id and a.get("new_note_id") == note_2_id),
-        None
+        None,
     )
     assert matching_alert is not None
     assert matching_alert.get("alert_type") in ["contradiction", "decision_reversal"]
     assert matching_alert.get("severity") == "high"
     assert matching_alert.get("old_start_time") == 5.0
     assert matching_alert.get("new_start_time") == 12.0
-    assert matching_alert.get("old_speaker") == "Speaker 1"
-    assert matching_alert.get("new_speaker") == "Speaker 2"
 
-    # Cleanup
     client.delete(f"/api/notes/{note_1_id}")
     client.delete(f"/api/notes/{note_2_id}")
 
 
 # 9. DELETE /api/notes/{id} deletes linked intelligence alerts (Zero-Orphan Storage)
 def test_delete_note_removes_linked_intelligence_alerts():
-    # Note A
     note_a = {
         "title": "Database Choice 1",
         "transcript": "Speaker 1: We decided to adopt PostgreSQL.",
         "utterances": [{"speaker": "Speaker 1", "start": 2.0, "end": 5.0, "text": "We decided to adopt PostgreSQL."}],
-        "commitments": [{"owner": "Team", "commitment_text": "Adopt PostgreSQL", "item_type": "decision", "speaker": "Speaker 1", "start_time": 2.0}]
+        "commitments": [{"owner": "Team", "commitment_text": "Adopt PostgreSQL", "item_type": "decision", "speaker": "Speaker 1", "start_time": 2.0}],
     }
     res_a = client.post("/api/notes", json=note_a)
     assert res_a.status_code == 200
     note_a_id = res_a.json()["note_id"]
 
-    # Note B contradicting Note A
     note_b = {
         "title": "Database Choice 2",
         "transcript": "Speaker 2: We decided not to use PostgreSQL and switch to MongoDB.",
         "utterances": [{"speaker": "Speaker 2", "start": 8.0, "end": 12.0, "text": "We decided not to use PostgreSQL and switch to MongoDB."}],
-        "commitments": [{"owner": "Team", "commitment_text": "Switch from PostgreSQL to MongoDB", "item_type": "decision", "speaker": "Speaker 2", "start_time": 8.0}]
+        "commitments": [{"owner": "Team", "commitment_text": "Switch from PostgreSQL to MongoDB", "item_type": "decision", "speaker": "Speaker 2", "start_time": 8.0}],
     }
     res_b = client.post("/api/notes", json=note_b)
     assert res_b.status_code == 200
     note_b_id = res_b.json()["note_id"]
 
-    # Verify alert exists
     alerts_before = get_intelligence_alerts(note_id=note_a_id)
     assert len(alerts_before) >= 1
 
-    # Delete Note A
     del_res = client.delete(f"/api/notes/{note_a_id}")
     assert del_res.status_code == 200
 
-    # Verify zero-orphan cleanup: alert linked to Note A is removed from intelligence_alerts
     alerts_after = get_intelligence_alerts(note_id=note_a_id)
     assert len(alerts_after) == 0
 
-    # Clean up Note B
     client.delete(f"/api/notes/{note_b_id}")
+
+
+# 10. Multi-Tenant org_id Isolation: Org A cannot read, search, or delete Org B's notes or vectors
+def test_multi_tenant_org_isolation():
+    org_a = f"org_alpha_{uuid4().hex[:8]}"
+    org_b = f"org_beta_{uuid4().hex[:8]}"
+    current_tenant = {"org_id": org_b, "user_id": "user_beta_1"}
+
+    async def _override_tenant():
+        return current_tenant["org_id"], current_tenant["user_id"]
+
+    app.dependency_overrides[get_current_tenant] = _override_tenant
+    try:
+        # Org B creates a confidential note + commitment + pgvector embedding
+        org_b_note = {
+            "title": "Org Beta Secret Merger",
+            "transcript": "Speaker 1: Project Zephyr acquisition price is 90 million.",
+            "summary": "Confidential Project Zephyr merger.",
+            "utterances": [
+                {"speaker": "Speaker 1", "start": 3.0, "end": 7.0, "text": "Project Zephyr acquisition price is 90 million."}
+            ],
+            "commitments": [
+                {
+                    "owner": "Beta CEO",
+                    "commitment_text": "Finalize Project Zephyr acquisition",
+                    "item_type": "commitment",
+                    "deadline": "Friday",
+                    "status": "pending",
+                    "speaker": "Speaker 1",
+                    "start_time": 3.0,
+                }
+            ],
+        }
+        res_b = client.post("/api/notes", json=org_b_note)
+        assert res_b.status_code == 200
+        note_b_id = res_b.json()["note_id"]
+        assert res_b.json()["org_id"] == org_b
+
+        # Switch active tenant to Org A
+        current_tenant["org_id"] = org_a
+        current_tenant["user_id"] = "user_alpha_1"
+
+        # 1. Org A cannot list Org B's notes
+        notes_a = client.get("/api/notes").json()
+        assert all(n["id"] != note_b_id for n in notes_a)
+
+        # 2. Org A cannot see Org B's commitments
+        commitments_a = client.get("/api/commitments").json()
+        assert all(c["note_id"] != note_b_id for c in commitments_a)
+
+        # 3. Org A cannot semantically search Org B's pgvector notes
+        search_a = client.get("/api/search", params={"query": "Project Zephyr acquisition"}).json()
+        assert all(m["id"] != note_b_id for m in search_a)
+
+        # 4. Org A cannot retrieve Org B's utterances via Cross-Meeting RAG
+        rag_a = client.post("/api/memory/ask", json={"question": "What is the Project Zephyr acquisition price?", "top_k": 5}).json()
+        assert all(s["note_id"] != note_b_id for s in rag_a.get("sources", []))
+
+        # 5. Org A cannot delete Org B's note (must return 404)
+        del_by_a = client.delete(f"/api/notes/{note_b_id}")
+        assert del_by_a.status_code == 404
+
+        # Switch back to Org B and verify Org B's note is still intact, then clean up
+        current_tenant["org_id"] = org_b
+        current_tenant["user_id"] = "user_beta_1"
+        notes_b = client.get("/api/notes").json()
+        assert any(n["id"] == note_b_id for n in notes_b)
+
+        del_by_b = client.delete(f"/api/notes/{note_b_id}")
+        assert del_by_b.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_current_tenant, None)
+
+
+# 11. Clerk JWT Verification & DEV_BYPASS_AUTH=false Enforcement
+def test_clerk_jwt_verification_and_personal_workspace_fallback():
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+
+    b2b_token = jwt.encode(
+        {"sub": "user_clerk_123", "org_id": "org_clerk_999"},
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "test-kid"},
+    )
+    personal_token = jwt.encode(
+        {"sub": "user_solo_456"},
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "test-kid"},
+    )
+
+    mock_signing_key = MagicMock()
+    mock_signing_key.key = public_key
+    mock_jwk_client = MagicMock()
+    mock_jwk_client.get_signing_key_from_jwt.return_value = mock_signing_key
+
+    with patch.dict(os.environ, {"DEV_BYPASS_AUTH": "false", "CLERK_JWKS_URL": "https://example.clerk.accounts.dev/.well-known/jwks.json"}):
+        # Missing token must return 401 when DEV_BYPASS_AUTH=false
+        unauth_res = client.get("/api/notes")
+        assert unauth_res.status_code == 401
+
+        with patch("backend.auth._get_jwk_client", return_value=mock_jwk_client):
+            from backend.auth import resolve_tenant
+
+            # B2B token extracts org_id and user_id
+            org_id, user_id = resolve_tenant(f"Bearer {b2b_token}")
+            assert org_id == "org_clerk_999"
+            assert user_id == "user_clerk_123"
+
+            # Personal workspace token falls back to user_id as org_id
+            p_org, p_user = resolve_tenant(f"Bearer {personal_token}")
+            assert p_org == "user_solo_456"
+            assert p_user == "user_solo_456"

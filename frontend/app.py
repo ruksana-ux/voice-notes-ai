@@ -42,6 +42,16 @@ try:
             os.environ["GEMINI_API_KEY"] = str(st.secrets["GEMINI_API_KEY"]).strip().strip("'\"")
         if "GROQ_API_KEY" in st.secrets:
             os.environ["GROQ_API_KEY"] = str(st.secrets["GROQ_API_KEY"]).strip().strip("'\"")
+        for _secret_key in (
+            "DATABASE_URL",
+            "CLERK_JWKS_URL",
+            "CLERK_SESSION_TOKEN",
+            "DEV_BYPASS_AUTH",
+            "DEV_DEFAULT_ORG_ID",
+            "DEV_DEFAULT_USER_ID",
+        ):
+            if _secret_key in st.secrets:
+                os.environ[_secret_key] = str(st.secrets[_secret_key]).strip().strip("'\"")
 except Exception:
     pass
 
@@ -136,6 +146,48 @@ try:
     init_db()
 except Exception:
     pass
+
+# Resolve B2B tenant context & Authorization header for API / backend calls
+try:
+    from backend.auth import resolve_tenant
+except (ImportError, ModuleNotFoundError):
+    try:
+        from auth import resolve_tenant
+    except Exception:
+        def resolve_tenant(authorization=None):
+            return (
+                os.getenv("DEV_DEFAULT_ORG_ID", "org_dev_default"),
+                os.getenv("DEV_DEFAULT_USER_ID", "user_dev_default"),
+            )
+
+
+def get_auth_headers() -> dict:
+    """Builds Authorization Bearer header from Clerk session token or DEV_BYPASS_AUTH demo token."""
+    token = ""
+    try:
+        token = st.session_state.get("clerk_session_token", "")
+    except Exception:
+        pass
+    if not token:
+        token = os.getenv("CLERK_SESSION_TOKEN", "").strip()
+    if not token and os.getenv("DEV_BYPASS_AUTH", "true").strip().lower() in ("1", "true", "yes", "on"):
+        token = "dev_bypass_token"
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def api_request(method: str, path: str, **kwargs):
+    """HTTP API client helper that automatically attaches B2B Authorization headers."""
+    base_url = os.getenv("BACKEND_API_URL", "http://127.0.0.1:8000").rstrip("/")
+    headers = dict(kwargs.pop("headers", {}) or {})
+    headers.update(get_auth_headers())
+    return requests.request(method, f"{base_url}{path}", headers=headers, **kwargs)
+
+
+try:
+    CURRENT_ORG_ID, CURRENT_USER_ID = resolve_tenant(get_auth_headers().get("Authorization"))
+except Exception:
+    CURRENT_ORG_ID = os.getenv("DEV_DEFAULT_ORG_ID", "org_dev_default")
+    CURRENT_USER_ID = os.getenv("DEV_DEFAULT_USER_ID", "user_dev_default")
 
 
 def format_time(seconds) -> str:
@@ -333,17 +385,17 @@ st.markdown("""
 
 # 4. Fetch all notes, commitments, and intelligence alerts
 try:
-    all_notes = get_all_notes()
+    all_notes = get_all_notes(org_id=CURRENT_ORG_ID)
 except Exception:
     all_notes = []
 
 try:
-    all_commitments = get_commitments()
+    all_commitments = get_commitments(org_id=CURRENT_ORG_ID)
 except Exception:
     all_commitments = []
 
 try:
-    all_alerts = get_intelligence_alerts()
+    all_alerts = get_intelligence_alerts(org_id=CURRENT_ORG_ID)
 except Exception:
     all_alerts = []
 
@@ -714,11 +766,11 @@ with tab_record:
 
                         # Auto-fulfill prior commitments confirmed in this meeting
                         for cid in st.session_state.get("fulfilled_commitment_ids", []):
-                            update_commitment_status(cid, "fulfilled")
+                            update_commitment_status(cid, "fulfilled", org_id=CURRENT_ORG_ID)
 
                         items_to_save = st.session_state.get("commitments") or st.session_state["action_items"]
 
-                        # Save to SQLite
+                        # Save to Supabase PostgreSQL
                         save_note(
                             note_id,
                             note_title.strip(),
@@ -727,22 +779,28 @@ with tab_record:
                             summary=st.session_state["summary"],
                             action_items=items_to_save,
                             audio_path=audio_path,
-                            utterances=st.session_state["utterances"]
+                            utterances=st.session_state["utterances"],
+                            org_id=CURRENT_ORG_ID,
+                            user_id=CURRENT_USER_ID,
                         )
 
-                        # Index in ChromaDB (both full note and utterance chunks for Cross-Meeting RAG)
+                        # Index in Supabase pgvector (both full note and utterance chunks for Cross-Meeting RAG)
                         add_note_to_vector_db(
                             note_id,
                             note_title.strip(),
                             final_text,
                             created_at,
                             summary=st.session_state["summary"],
-                            utterances=st.session_state["utterances"]
+                            utterances=st.session_state["utterances"],
+                            org_id=CURRENT_ORG_ID,
+                            user_id=CURRENT_USER_ID,
                         )
 
                         # Cross-Meeting Intelligence: detect contradictions, reversals & recurring blockers
                         try:
-                            historical_commitments = [c for c in get_commitments() if c.get("note_id") != note_id]
+                            historical_commitments = [
+                                c for c in get_commitments(org_id=CURRENT_ORG_ID) if c.get("note_id") != note_id
+                            ]
                             detected_alerts = detect_cross_meeting_intelligence(
                                 new_note_id=note_id,
                                 new_note_title=note_title.strip(),
@@ -752,7 +810,11 @@ with tab_record:
                                 historical_commitments=historical_commitments
                             )
                             if detected_alerts:
-                                save_intelligence_alerts(detected_alerts)
+                                save_intelligence_alerts(
+                                    detected_alerts,
+                                    org_id=CURRENT_ORG_ID,
+                                    user_id=CURRENT_USER_ID,
+                                )
                                 st.toast(f"🚨 {len(detected_alerts)} Cross-Meeting Intelligence Alert(s) Detected!", icon="⚠️")
                         except Exception:
                             pass
@@ -780,7 +842,7 @@ with tab_commitments:
     st.caption("Track action items, deliverables, and consensus decisions across all meetings with owner accountability and clickable audio verification.")
 
     try:
-        commitments_list = get_commitments()
+        commitments_list = get_commitments(org_id=CURRENT_ORG_ID)
     except Exception:
         commitments_list = []
 
@@ -868,7 +930,7 @@ with tab_commitments:
                     label_visibility="collapsed"
                 )
                 if new_state != is_fulfilled:
-                    update_commitment_status(c_id, "fulfilled" if new_state else "pending")
+                    update_commitment_status(c_id, "fulfilled" if new_state else "pending", org_id=CURRENT_ORG_ID)
                     st.toast(f"Marked as {'Fulfilled' if new_state else 'Pending'}!", icon="✅" if new_state else "⏳")
                     st.rerun()
 
@@ -1006,7 +1068,7 @@ with tab_intelligence:
                 with col_top_r:
                     btn_label = "Mark Resolved" if is_active else "Reopen Alert"
                     if st.button(btn_label, key=f"btn_toggle_alert_{aid}_{a_idx}", use_container_width=True):
-                        update_alert_status(aid, "resolved" if is_active else "active")
+                        update_alert_status(aid, "resolved" if is_active else "active", org_id=CURRENT_ORG_ID)
                         st.toast(f"Alert marked as {'resolved' if is_active else 'active'}!", icon="✅")
                         st.rerun()
 
@@ -1097,7 +1159,7 @@ with tab_search:
             st.session_state["last_asked_rag_q"] = rag_question.strip()
             with st.spinner("Searching timestamped meeting segments & synthesizing answer..."):
                 try:
-                    rag_res = ask_cross_meeting_memory(rag_question.strip(), top_k=6)
+                    rag_res = ask_cross_meeting_memory(rag_question.strip(), top_k=6, org_id=CURRENT_ORG_ID)
                     st.session_state["curr_rag_answer"] = rag_res.get("answer", "")
                     st.session_state["curr_rag_sources"] = rag_res.get("sources", [])
                 except Exception as e:
@@ -1188,7 +1250,7 @@ with tab_search:
         if search_query.strip() and (search_clicked or search_query):
             with st.spinner("Searching vector index..."):
                 try:
-                    matches = semantic_search(search_query.strip())
+                    matches = semantic_search(search_query.strip(), org_id=CURRENT_ORG_ID)
                     if matches:
                         st.success(f"Found {len(matches)} relevant note(s):")
                         for m_idx, m in enumerate(matches):
@@ -1338,8 +1400,8 @@ with tab_library:
                     # Deletes SQLite row, ChromaDB vector, AND physical audio file from disk
                     if st.button("🗑️ Delete Note & Audio", key=f"del_note_{note['id']}", type="secondary", use_container_width=True):
                         try:
-                            delete_note(note['id'])
-                            delete_note_from_vector_db(note['id'])
+                            delete_note(note['id'], org_id=CURRENT_ORG_ID)
+                            delete_note_from_vector_db(note['id'], org_id=CURRENT_ORG_ID)
                             st.toast(f"Deleted '{note['title']}' and removed audio from storage.", icon="🗑️")
                             st.rerun()
                         except Exception as e:

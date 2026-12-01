@@ -571,19 +571,22 @@ def answer_cross_meeting_memory(question: str, sources: list) -> str:
     return rag_extractive_fallback(question, sources)
 
 
-def ask_cross_meeting_memory(question: str, top_k: int = 6) -> dict:
+def ask_cross_meeting_memory(question: str, top_k: int = 6, org_id: str = None) -> dict:
     """
     Main RAG workflow:
-    1. Retrieves top_k timestamped utterance chunks from ChromaDB.
+    1. Retrieves top_k timestamped utterance chunks from Supabase pgvector for org_id.
     2. Synthesizes an answer with inline citations grounded in audio recordings.
     """
     try:
         from .vector_store import search_utterances
+        from .config import DEFAULT_ORG_ID
     except (ImportError, ValueError):
         try:
             from backend.vector_store import search_utterances
+            from backend.config import DEFAULT_ORG_ID
         except (ImportError, ValueError):
             from vector_store import search_utterances
+            from config import DEFAULT_ORG_ID
     clean_q = question.strip()
     if not clean_q:
         return {
@@ -591,7 +594,37 @@ def ask_cross_meeting_memory(question: str, top_k: int = 6) -> dict:
             "sources": []
         }
 
-    sources = search_utterances(clean_q, limit=top_k)
+    tenant_org = org_id or DEFAULT_ORG_ID
+    sources = search_utterances(clean_q, limit=top_k, org_id=tenant_org)
+    answer = answer_cross_meeting_memory(clean_q, sources)
+
+    return {
+        "answer": answer,
+        "sources": sources
+    }
+
+
+async def ask_cross_meeting_memory_async(question: str, top_k: int = 6, org_id: str = None) -> dict:
+    """Async variant of ask_cross_meeting_memory for FastAPI async routes."""
+    try:
+        from .vector_store import search_utterances_async
+        from .config import DEFAULT_ORG_ID
+    except (ImportError, ValueError):
+        try:
+            from backend.vector_store import search_utterances_async
+            from backend.config import DEFAULT_ORG_ID
+        except (ImportError, ValueError):
+            from vector_store import search_utterances_async
+            from config import DEFAULT_ORG_ID
+    clean_q = question.strip()
+    if not clean_q:
+        return {
+            "answer": "Please provide a question to search across your meetings.",
+            "sources": []
+        }
+
+    tenant_org = org_id or DEFAULT_ORG_ID
+    sources = await search_utterances_async(clean_q, limit=top_k, org_id=tenant_org)
     answer = answer_cross_meeting_memory(clean_q, sources)
 
     return {

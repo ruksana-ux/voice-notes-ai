@@ -7,8 +7,15 @@ pydantic>=2.0.0
 # Deepgram Speech-to-Text & Audio Intelligence SDK
 deepgram-sdk>=3.0.0
 
-# Vector Database & Storage
-chromadb>=0.4.22
+# Database & Vector Storage (Supabase PostgreSQL + pgvector)
+asyncpg>=0.29.0
+sqlalchemy[asyncio]>=2.0.0
+greenlet>=3.0.0
+pgvector>=0.3.0
+
+# Authentication (Clerk B2B JWT / JWKS)
+PyJWT>=2.8.0
+cryptography>=42.0.0
 
 # Environment Variables & Configuration
 python-dotenv>=1.0.0

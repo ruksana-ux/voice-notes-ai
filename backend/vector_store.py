@@ -1,57 +1,19 @@
-import os
 import hashlib
 import math
-from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import text
 
 try:
-    from .config import CHROMA_PATH
+    from .config import DEFAULT_ORG_ID, DEFAULT_USER_ID
+    from .database import _get_session_factory, _run_sync, _set_rls_org
 except (ImportError, ValueError):
     try:
-        from backend.config import CHROMA_PATH
+        from backend.config import DEFAULT_ORG_ID, DEFAULT_USER_ID
+        from backend.database import _get_session_factory, _run_sync, _set_rls_org
     except (ImportError, ValueError):
-        try:
-            from config import CHROMA_PATH
-        except (ImportError, ValueError):
-            import tempfile
-            CHROMA_PATH = Path(tempfile.gettempdir()) / "voice_notes_chroma"
-
-# Vector database client & collection (lazy loaded to prevent import failures)
-_client = None
-_collection = None
-
-
-def get_collection():
-    global _client, _collection
-    if _collection is None:
-        try:
-            import chromadb
-            _client = chromadb.PersistentClient(path=str(CHROMA_PATH))
-            _collection = _client.get_or_create_collection(
-                name="voice_notes",
-                metadata={"hnsw:space": "cosine"}
-            )
-        except Exception:
-            try:
-                import chromadb
-                import tempfile
-                tmp_chroma = Path(tempfile.gettempdir()) / "voice_notes_chroma"
-                _client = chromadb.PersistentClient(path=str(tmp_chroma))
-                _collection = _client.get_or_create_collection(
-                    name="voice_notes",
-                    metadata={"hnsw:space": "cosine"}
-                )
-            except Exception:
-                try:
-                    import chromadb
-                    _client = chromadb.Client()
-                    _collection = _client.get_or_create_collection(
-                        name="voice_notes",
-                        metadata={"hnsw:space": "cosine"}
-                    )
-                except Exception:
-                    _collection = None
-    return _collection
-
+        from config import DEFAULT_ORG_ID, DEFAULT_USER_ID
+        from database import _get_session_factory, _run_sync, _set_rls_org
 
 # AI embedding model (lazy loaded)
 embedding_model = None
@@ -59,41 +21,34 @@ embedding_model = None
 
 def get_embedding_model():
     global embedding_model
-    # Unit tests must stay completely offline: never load (or download) a
-    # sentence-transformers model when running under the CI test environment.
-    if os.getenv("TESTING", "").lower() == "true":
-        return None
     if embedding_model is None:
         try:
             from sentence_transformers import SentenceTransformer
-            # 1. Try loading cached local model first
             embedding_model = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
         except Exception:
             try:
                 from sentence_transformers import SentenceTransformer
-                # 2. Fast probe: check if huggingface is reachable within 1.5 seconds
                 import urllib.request
                 urllib.request.urlopen("https://huggingface.co", timeout=1.5)
                 embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
             except Exception:
-                # Mark as explicitly False to avoid repeated probe attempts in offline/sandboxed environments
                 embedding_model = False
 
     return embedding_model if embedding_model is not False else None
 
 
-def create_embedding(text: str):
+def create_embedding(text_input: str) -> List[float]:
     try:
         model = get_embedding_model()
         if model:
-            embedding = model.encode(text)
-            return embedding.tolist()
+            embedding = model.encode(text_input)
+            return [float(x) for x in embedding.tolist()]
     except Exception:
         pass
 
     # Deterministic 384-dimensional fallback embedding if offline or network unavailable
     vec = [0.0] * 384
-    for word in text.lower().split():
+    for word in text_input.lower().split():
         h = int(hashlib.md5(word.encode()).hexdigest(), 16)
         idx = h % 384
         vec[idx] += 1.0
@@ -101,250 +56,295 @@ def create_embedding(text: str):
     return [x / norm for x in vec]
 
 
-def create_embeddings(texts: list):
+def create_embeddings(texts: list) -> List[List[float]]:
     if not texts:
         return []
     try:
         model = get_embedding_model()
         if model:
             embeddings = model.encode(texts)
-            return embeddings.tolist()
+            return [[float(x) for x in row] for row in embeddings.tolist()]
     except Exception:
         pass
     return [create_embedding(t) for t in texts]
 
 
-def add_note_to_vector_db(note_id, title, transcript, created_at, summary="", utterances=None):
+def _format_pgvector(vec: List[float]) -> str:
+    return "[" + ",".join(f"{float(v):.8f}" for v in vec) + "]"
+
+
+async def add_note_to_vector_db_async(
+    note_id: str,
+    title: str,
+    transcript: str,
+    created_at: str,
+    summary: str = "",
+    utterances: Optional[List[Any]] = None,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
     """
     Indexes both:
     1. Full note document (doc_type='note') for meeting-level semantic search.
     2. Timestamped utterance chunks (doc_type='utterance') with speaker and time range
        for granular Conversational Cross-Meeting Memory RAG.
+    Stored in Supabase pgvector (note_embeddings) isolated by org_id.
     """
-    coll = get_collection()
-    if coll is None:
-        return
+    rows_to_upsert: List[Dict[str, Any]] = []
 
-    ids_to_upsert = []
-    docs_to_upsert = []
-    meta_to_upsert = []
-
-    # 1. Full Note Document Chunk
     note_doc = f"{title}\n{summary}\n{transcript}".strip()
-    ids_to_upsert.append(str(note_id))
-    docs_to_upsert.append(note_doc)
-    meta_to_upsert.append({
+    rows_to_upsert.append({
+        "id": str(note_id),
+        "org_id": str(org_id),
+        "user_id": str(user_id),
         "note_id": str(note_id),
         "doc_type": "note",
-        "title": str(title),
         "note_title": str(title),
+        "summary": str(summary or ""),
+        "speaker": "Speaker 1",
+        "start_time": 0.0,
+        "end_time": 0.0,
+        "content": note_doc,
         "created_at": str(created_at),
-        "summary": str(summary or "")
     })
 
-    # 2. Utterance-Level Vector Indexing
     if utterances and isinstance(utterances, list):
         for idx, u in enumerate(utterances):
             if not isinstance(u, dict):
                 continue
-            text = str(u.get("text", "")).strip()
-            if not text:
+            u_text = str(u.get("text", "")).strip()
+            if not u_text:
                 continue
             speaker = str(u.get("speaker") or "Speaker 1")
             start_t = float(u.get("start", 0.0))
             end_t = float(u.get("end", 0.0))
-            
-            utt_id = f"utt_{note_id}_{idx}"
-            # Embed title, speaker, and utterance for maximal semantic retrieval precision
-            utt_doc = f"[{title}] {speaker} ({start_t:.1f}s): {text}"
 
-            ids_to_upsert.append(utt_id)
-            docs_to_upsert.append(utt_doc)
-            meta_to_upsert.append({
+            utt_id = f"utt_{note_id}_{idx}"
+            rows_to_upsert.append({
+                "id": utt_id,
+                "org_id": str(org_id),
+                "user_id": str(user_id),
                 "note_id": str(note_id),
                 "doc_type": "utterance",
                 "note_title": str(title),
-                "created_at": str(created_at),
+                "summary": str(summary or ""),
                 "speaker": speaker,
                 "start_time": start_t,
                 "end_time": end_t,
-                "text": text
+                "content": u_text,
+                "created_at": str(created_at),
             })
 
-    # Batch encode all embeddings efficiently
-    embeddings = create_embeddings(docs_to_upsert)
+    texts_to_embed = [
+        r["content"]
+        if r["doc_type"] == "note"
+        else f"[{r['note_title']}] {r['speaker']} ({r['start_time']:.1f}s): {r['content']}"
+        for r in rows_to_upsert
+    ]
+    embeddings = create_embeddings(texts_to_embed)
 
-    try:
-        coll.upsert(
-            ids=ids_to_upsert,
-            documents=docs_to_upsert,
-            embeddings=embeddings,
-            metadatas=meta_to_upsert
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            for row, vec in zip(rows_to_upsert, embeddings):
+                row_params = dict(row)
+                row_params["embedding"] = _format_pgvector(vec)
+                await session.execute(
+                    text("""
+                        INSERT INTO note_embeddings
+                        (id, org_id, user_id, note_id, doc_type, note_title, summary, speaker, start_time, end_time, content, embedding, created_at)
+                        VALUES
+                        (:id, :org_id, :user_id, :note_id, :doc_type, :note_title, :summary, :speaker, :start_time, :end_time, :content, CAST(:embedding AS vector), :created_at)
+                        ON CONFLICT (id) DO UPDATE SET
+                            org_id = EXCLUDED.org_id,
+                            user_id = EXCLUDED.user_id,
+                            note_id = EXCLUDED.note_id,
+                            doc_type = EXCLUDED.doc_type,
+                            note_title = EXCLUDED.note_title,
+                            summary = EXCLUDED.summary,
+                            speaker = EXCLUDED.speaker,
+                            start_time = EXCLUDED.start_time,
+                            end_time = EXCLUDED.end_time,
+                            content = EXCLUDED.content,
+                            embedding = EXCLUDED.embedding,
+                            created_at = EXCLUDED.created_at
+                    """),
+                    row_params,
+                )
+
+
+def add_note_to_vector_db(
+    note_id: str,
+    title: str,
+    transcript: str,
+    created_at: str,
+    summary: str = "",
+    utterances: Optional[List[Any]] = None,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+) -> None:
+    _run_sync(
+        add_note_to_vector_db_async(
+            note_id=note_id,
+            title=title,
+            transcript=transcript,
+            created_at=created_at,
+            summary=summary,
+            utterances=utterances,
+            org_id=org_id,
+            user_id=user_id,
         )
-    except Exception:
-        pass
+    )
 
 
-def semantic_search(query: str, limit: int = 5):
-    """Searches full meeting notes for conceptual exploration."""
-    coll = get_collection()
-    if coll is None:
-        return []
+async def semantic_search_async(
+    query: str,
+    limit: int = 5,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    """Searches full meeting notes in pgvector using cosine distance (<=>) filtered by org_id."""
+    q_vec = _format_pgvector(create_embedding(query))
+    session_factory = _get_session_factory()
 
-    try:
-        total_count = coll.count()
-    except Exception:
-        return []
-
-    if total_count == 0:
-        return []
-
-    query_embedding = create_embedding(query)
-    
-    # Try searching documents of type 'note' first
-    try:
-        results = coll.query(
-            query_embeddings=[query_embedding],
-            n_results=min(limit, total_count),
-            where={"doc_type": "note"}
-        )
-    except Exception:
-        results = None
-
-    # Fallback if no doc_type='note' results found (e.g. legacy records)
-    if not results or not results.get("ids") or not results["ids"][0]:
-        try:
-            results = coll.query(
-                query_embeddings=[query_embedding],
-                n_results=min(limit, total_count)
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    SELECT id, note_id, note_title, summary, content, created_at,
+                           (embedding <=> CAST(:q_vec AS vector)) AS distance
+                    FROM note_embeddings
+                    WHERE org_id = :org_id AND doc_type = 'note'
+                    ORDER BY embedding <=> CAST(:q_vec AS vector) ASC
+                    LIMIT :limit
+                """),
+                {"q_vec": q_vec, "org_id": str(org_id), "limit": int(limit)},
             )
-        except Exception:
-            return []
+            rows = res.mappings().all()
+
+            if not rows:
+                res = await session.execute(
+                    text("""
+                        SELECT id, note_id, note_title, summary, content, created_at,
+                               (embedding <=> CAST(:q_vec AS vector)) AS distance
+                        FROM note_embeddings
+                        WHERE org_id = :org_id
+                        ORDER BY embedding <=> CAST(:q_vec AS vector) ASC
+                        LIMIT :limit
+                    """),
+                    {"q_vec": q_vec, "org_id": str(org_id), "limit": int(limit)},
+                )
+                rows = res.mappings().all()
 
     matches = []
-    if results and results.get("ids") and results["ids"][0]:
-        for i, doc_id in enumerate(results["ids"][0]):
-            meta = results["metadatas"][0][i] or {}
-            title = meta.get("title") or meta.get("note_title") or "Meeting Note"
-            matches.append({
-                "id": meta.get("note_id", doc_id),
-                "transcript": results["documents"][0][i],
-                "metadata": {
-                    "title": title,
-                    "created_at": meta.get("created_at", ""),
-                    "summary": meta.get("summary", "")
-                },
-                "distance": results["distances"][0][i]
-            })
+    for r in rows:
+        matches.append({
+            "id": r.get("note_id") or r.get("id"),
+            "transcript": r.get("content") or "",
+            "metadata": {
+                "title": r.get("note_title") or "Meeting Note",
+                "created_at": r.get("created_at") or "",
+                "summary": r.get("summary") or "",
+            },
+            "distance": float(r.get("distance") or 0.0),
+        })
     return matches
 
 
-def search_utterances(query: str, limit: int = 6):
+def semantic_search(
+    query: str,
+    limit: int = 5,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    return _run_sync(semantic_search_async(query=query, limit=limit, org_id=org_id))
+
+
+async def search_utterances_async(
+    query: str,
+    limit: int = 6,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
     """
-    Searches across timestamped meeting utterances for Cross-Meeting Memory RAG.
-    Returns rich metadata with exact speaker, timestamps, and note information.
+    Searches across timestamped meeting utterances in pgvector using cosine distance (<=>)
+    strictly isolated to org_id.
     """
-    coll = get_collection()
-    if coll is None:
-        return []
+    q_vec = _format_pgvector(create_embedding(query))
+    session_factory = _get_session_factory()
 
-    try:
-        total_count = coll.count()
-    except Exception:
-        return []
-
-    if total_count == 0:
-        return []
-
-    query_embedding = create_embedding(query)
-    
-    # 1. Search utterance chunks
-    try:
-        results = coll.query(
-            query_embeddings=[query_embedding],
-            n_results=min(limit, total_count),
-            where={"doc_type": "utterance"}
-        )
-    except Exception:
-        results = None
-
-    # 2. Fallback to general search if no utterance chunks found (e.g. legacy notes)
-    if not results or not results.get("ids") or not results["ids"][0]:
-        try:
-            results = coll.query(
-                query_embeddings=[query_embedding],
-                n_results=min(limit, total_count)
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    SELECT id, note_id, note_title, speaker, start_time, end_time, content, created_at,
+                           (embedding <=> CAST(:q_vec AS vector)) AS distance
+                    FROM note_embeddings
+                    WHERE org_id = :org_id AND doc_type = 'utterance'
+                    ORDER BY embedding <=> CAST(:q_vec AS vector) ASC
+                    LIMIT :limit
+                """),
+                {"q_vec": q_vec, "org_id": str(org_id), "limit": int(limit)},
             )
-        except Exception:
-            return []
+            rows = res.mappings().all()
+
+            if not rows:
+                res = await session.execute(
+                    text("""
+                        SELECT id, note_id, note_title, speaker, start_time, end_time, content, created_at,
+                               (embedding <=> CAST(:q_vec AS vector)) AS distance
+                        FROM note_embeddings
+                        WHERE org_id = :org_id
+                        ORDER BY embedding <=> CAST(:q_vec AS vector) ASC
+                        LIMIT :limit
+                    """),
+                    {"q_vec": q_vec, "org_id": str(org_id), "limit": int(limit)},
+                )
+                rows = res.mappings().all()
 
     matched_sources = []
-    if results and results.get("ids") and results["ids"][0]:
-        for i, doc_id in enumerate(results["ids"][0]):
-            meta = results["metadatas"][0][i] or {}
-            raw_text = meta.get("text") or results["documents"][0][i]
-            note_title = meta.get("note_title") or meta.get("title") or "Recorded Meeting"
-            
-            matched_sources.append({
-                "note_id": meta.get("note_id", doc_id),
-                "note_title": note_title,
-                "created_at": meta.get("created_at", ""),
-                "speaker": meta.get("speaker", "Speaker 1"),
-                "start_time": float(meta.get("start_time", 0.0)),
-                "end_time": float(meta.get("end_time", 0.0)),
-                "text": raw_text,
-                "distance": results["distances"][0][i]
-            })
-
+    for r in rows:
+        matched_sources.append({
+            "note_id": r.get("note_id") or r.get("id"),
+            "note_title": r.get("note_title") or "Recorded Meeting",
+            "created_at": r.get("created_at") or "",
+            "speaker": r.get("speaker") or "Speaker 1",
+            "start_time": float(r.get("start_time") or 0.0),
+            "end_time": float(r.get("end_time") or 0.0),
+            "text": r.get("content") or "",
+            "distance": float(r.get("distance") or 0.0),
+        })
     return matched_sources
 
 
-def delete_note_from_vector_db(note_id: str):
-    """
-    Zero-Orphan Cleanup: Deletes both the meeting note vector AND all associated
-    utterance chunks from ChromaDB matching note_id.
-    """
-    coll = get_collection()
-    if coll is None:
-        return
-
-    try:
-        coll.delete(where={"note_id": str(note_id)})
-    except Exception:
-        pass
-
-    try:
-        coll.delete(ids=[str(note_id)])
-    except Exception:
-        pass
+def search_utterances(
+    query: str,
+    limit: int = 6,
+    org_id: str = DEFAULT_ORG_ID,
+) -> List[Dict[str, Any]]:
+    return _run_sync(search_utterances_async(query=query, limit=limit, org_id=org_id))
 
 
-def sync_existing_notes_if_needed():
-    """
-    Backfills/syncs existing SQLite notes into ChromaDB with utterance-level chunks
-    so older recordings are immediately searchable via Cross-Meeting Memory RAG.
-    """
-    try:
-        try:
-            from .database import get_all_notes
-        except (ImportError, ValueError):
-            try:
-                from backend.database import get_all_notes
-            except (ImportError, ValueError):
-                from database import get_all_notes
+async def delete_note_from_vector_db_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> None:
+    """Zero-Orphan Cleanup: deletes all pgvector embeddings for note_id within org_id."""
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            await session.execute(
+                text("""
+                    DELETE FROM note_embeddings
+                    WHERE org_id = :org_id AND (note_id = :note_id OR id = :note_id)
+                """),
+                {"org_id": str(org_id), "note_id": str(note_id)},
+            )
 
-        notes = get_all_notes()
-        for note in notes:
-            note_id = note.get("id")
-            utterances = note.get("utterances", [])
-            if note_id:
-                add_note_to_vector_db(
-                    note_id=note_id,
-                    title=note.get("title", "Meeting Note"),
-                    transcript=note.get("transcript", ""),
-                    created_at=note.get("created_at", ""),
-                    summary=note.get("summary", ""),
-                    utterances=utterances
-                )
-    except Exception:
-        pass
+
+def delete_note_from_vector_db(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> None:
+    _run_sync(delete_note_from_vector_db_async(note_id=note_id, org_id=org_id))

@@ -14,19 +14,24 @@ Run with:
 """
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 import httpx
-from arq import create_pool
+from arq import create_pool, cron
 from arq.connections import ArqRedis, RedisSettings
 
 try:
     from .ai_service import analyze_transcript, detect_cross_meeting_intelligence
     from .config import get_upstash_redis_url
     from .database import (
+        clear_note_audio_async,
         get_commitments_async,
         get_note_status_async,
+        get_notes_for_audio_cleanup_async,
+        get_org_settings_async,
         get_pending_commitments_async,
+        has_active_share_link_async,
         init_db_async,
         save_intelligence_alerts_async,
         save_note_async,
@@ -34,15 +39,19 @@ try:
         update_note_status_async,
     )
     from .deepgram_service import transcribe_audio
-    from .storage_cloudinary import get_audio_playback_url
+    from .storage_cloudinary import delete_audio_object, get_audio_playback_url
     from .vector_store import add_note_to_vector_db_async
 except (ImportError, ValueError):
     from backend.ai_service import analyze_transcript, detect_cross_meeting_intelligence
     from backend.config import get_upstash_redis_url
     from backend.database import (
+        clear_note_audio_async,
         get_commitments_async,
         get_note_status_async,
+        get_notes_for_audio_cleanup_async,
+        get_org_settings_async,
         get_pending_commitments_async,
+        has_active_share_link_async,
         init_db_async,
         save_intelligence_alerts_async,
         save_note_async,
@@ -50,7 +59,7 @@ except (ImportError, ValueError):
         update_note_status_async,
     )
     from backend.deepgram_service import transcribe_audio
-    from backend.storage_cloudinary import get_audio_playback_url
+    from backend.storage_cloudinary import delete_audio_object, get_audio_playback_url
     from backend.vector_store import add_note_to_vector_db_async
 
 
@@ -165,7 +174,20 @@ async def process_meeting_audio(
         if not audio_bytes:
             raise ValueError("Downloaded audio asset is empty.")
 
-        transcription = await asyncio.to_thread(transcribe_audio, audio_bytes, content_type)
+        # Zero Data Retention is an organization-level privacy control. Fail
+        # closed (opt out) if settings cannot be read.
+        try:
+            org_settings = await get_org_settings_async(org_id=org_id)
+        except Exception:
+            org_settings = {}
+        zero_data_retention = bool(org_settings.get("zero_data_retention", True))
+
+        transcription = await asyncio.to_thread(
+            transcribe_audio,
+            audio_bytes,
+            content_type,
+            mip_opt_out=zero_data_retention,
+        )
         transcript = str(transcription.get("transcript") or "").strip()
         if not transcript:
             raise ValueError("No speech detected in the uploaded audio.")
@@ -265,6 +287,85 @@ async def process_meeting_audio(
         raise
 
 
+def _note_age_days(created_at: Any) -> Optional[float]:
+    if not created_at:
+        return None
+    raw = str(created_at).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if not parsed.tzinfo:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds() / 86400.0
+
+
+async def cleanup_expired_audio(ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    ARQ cron: enforces each organization's audio retention window.
+
+    Raw audio is deleted from Cloudinary once `created_at` is older than the
+    organization's `retention_days`, unless the note still has an active,
+    unrevoked public share link. Transcripts, decisions and commitments are
+    always retained.
+    """
+    notes = await get_notes_for_audio_cleanup_async()
+    settings_cache: Dict[str, Dict[str, Any]] = {}
+    deleted: list[str] = []
+    skipped_active_share: list[str] = []
+    skipped_retention: list[str] = []
+    errors: list[Dict[str, str]] = []
+
+    for note in notes:
+        note_id = str(note.get("id") or "")
+        org_id = str(note.get("org_id") or "")
+        if not note_id or not org_id:
+            continue
+
+        settings = settings_cache.get(org_id)
+        if settings is None:
+            try:
+                settings = await get_org_settings_async(org_id=org_id)
+                settings_cache[org_id] = settings
+            except Exception as exc:
+                errors.append({"note_id": note_id, "error": str(exc)[:300]})
+                continue
+
+        retention_days = int(settings.get("retention_days") or 30)
+        age_days = _note_age_days(note.get("created_at"))
+        if age_days is None or age_days < retention_days:
+            skipped_retention.append(note_id)
+            continue
+
+        try:
+            if await has_active_share_link_async(note_id, org_id=org_id):
+                skipped_active_share.append(note_id)
+                continue
+        except Exception as exc:
+            # Fail safe: never delete audio we cannot prove is unshared.
+            errors.append({"note_id": note_id, "error": str(exc)[:300]})
+            continue
+
+        audio_reference = str(note.get("audio_public_id") or note.get("audio_path") or "")
+        try:
+            if audio_reference:
+                await asyncio.to_thread(delete_audio_object, audio_reference)
+            await clear_note_audio_async(note_id, org_id=org_id)
+            deleted.append(note_id)
+        except Exception as exc:
+            errors.append({"note_id": note_id, "error": str(exc)[:300]})
+
+    return {
+        "scanned": len(notes),
+        "deleted": deleted,
+        "skipped_active_share": skipped_active_share,
+        "skipped_retention": skipped_retention,
+        "errors": errors,
+    }
+
+
 async def worker_startup(ctx: Dict[str, Any]) -> None:
     """Ensures the Supabase schema is present before processing jobs."""
     try:
@@ -283,6 +384,7 @@ def _safe_redis_settings() -> RedisSettings:
 
 class WorkerSettings:
     functions = [process_meeting_audio]
+    cron_jobs = [cron(cleanup_expired_audio, hour=3, minute=0)]
     on_startup = worker_startup
     redis_settings = _safe_redis_settings()
     max_jobs = 5

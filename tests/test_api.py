@@ -4,6 +4,7 @@ import os
 import math
 import base64
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 from unittest.mock import patch, MagicMock, AsyncMock
@@ -20,7 +21,7 @@ for _llm_key in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
     os.environ.pop(_llm_key, None)
 
 from backend.main import app
-from backend.auth import get_current_tenant
+from backend.auth import get_current_tenant, get_current_org_role
 from backend.config import MAX_AUDIO_SIZE
 from backend.database import (
     init_db,
@@ -39,11 +40,14 @@ if not _USE_LIVE_SUPABASE:
     import backend.database as _db_mod
     import backend.vector_store as _vs_mod
     import backend.main as _main_mod
+    import backend.worker as _worker_mod
 
     _MEM_NOTES = {}
     _MEM_COMMITMENTS = {}
     _MEM_ALERTS = {}
     _MEM_VECTORS = {}
+    _MEM_SHARE_LINKS = {}
+    _MEM_ORG_SETTINGS = {}
 
     def _cosine_dist(a, b):
         dot = sum(x * y for x, y in zip(a, b))
@@ -72,6 +76,7 @@ if not _USE_LIVE_SUPABASE:
             "audio_public_id": audio_public_id or "",
             "status": status or "ready",
             "error_message": error_message or "",
+            "speaker_map": {},
             "utterances": utterances or [],
             "utterances_json": json.dumps(utterances or []),
         }
@@ -91,6 +96,9 @@ if not _USE_LIVE_SUPABASE:
                         "deadline": itm.get("deadline", "No deadline"),
                         "status": itm.get("status", "pending"),
                         "speaker": itm.get("speaker", "Speaker 1"),
+                        "speaker_id": itm.get("speaker_id") or itm.get("speaker", "Speaker 1"),
+                        "verified": bool(itm.get("verified", False)),
+                        "verified_by": itm.get("verified_by"),
                         "start_time": float(itm.get("start_time", 0.0)),
                         "created_at": created_at,
                     }
@@ -231,6 +239,144 @@ if not _USE_LIVE_SUPABASE:
         a["status"] = new_status.lower()
         return True
 
+    # --- Phase 3A offline fallbacks: speakers, verification, sharing, settings ---
+
+    async def _mem_update_note_speaker_map_async(note_id, speaker_map, org_id="org_dev_default"):
+        n = _MEM_NOTES.get(note_id)
+        if not n or n["org_id"] != org_id:
+            return False
+        n["speaker_map"] = dict(speaker_map or {})
+        return True
+
+    async def _mem_get_commitment_by_id_async(commitment_id, org_id="org_dev_default"):
+        c = _MEM_COMMITMENTS.get(commitment_id)
+        if not c or c["org_id"] != org_id:
+            return None
+        return dict(c)
+
+    async def _mem_update_commitment_verification_async(
+        commitment_id, verified, verified_by=None, org_id="org_dev_default"
+    ):
+        c = _MEM_COMMITMENTS.get(commitment_id)
+        if not c or c["org_id"] != org_id:
+            return False
+        c["verified"] = bool(verified)
+        c["verified_by"] = verified_by
+        return True
+
+    async def _mem_create_share_link_async(
+        note_id, org_id, token, hide_transcript=False, expires_at=None
+    ):
+        from datetime import datetime, timezone
+        if isinstance(expires_at, datetime):
+            expires_iso = expires_at.isoformat()
+        elif expires_at:
+            expires_iso = str(expires_at)
+        else:
+            expires_iso = None
+        record = {
+            "id": str(uuid4()),
+            "note_id": str(note_id),
+            "org_id": str(org_id),
+            "token": str(token),
+            "hide_transcript": bool(hide_transcript),
+            "expires_at": expires_iso,
+            "revoked": False,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _MEM_SHARE_LINKS[str(token)] = record
+        return dict(record)
+
+    async def _mem_get_share_link_by_token_async(token):
+        record = _MEM_SHARE_LINKS.get(str(token))
+        return dict(record) if record else None
+
+    async def _mem_revoke_share_links_for_note_async(note_id, org_id="org_dev_default"):
+        count = 0
+        for record in _MEM_SHARE_LINKS.values():
+            if (
+                record["note_id"] == note_id
+                and record["org_id"] == org_id
+                and not record["revoked"]
+            ):
+                record["revoked"] = True
+                count += 1
+        return count
+
+    async def _mem_has_active_share_link_async(note_id, org_id="org_dev_default"):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        for record in _MEM_SHARE_LINKS.values():
+            if record["note_id"] != note_id or record["org_id"] != org_id:
+                continue
+            if record["revoked"]:
+                continue
+            expires = record.get("expires_at")
+            if not expires:
+                return True
+            raw = str(expires)
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(raw)
+                if not parsed.tzinfo:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed > now:
+                    return True
+            except ValueError:
+                return True
+        return False
+
+    async def _mem_get_org_settings_async(org_id="org_dev_default"):
+        record = _MEM_ORG_SETTINGS.get(org_id)
+        if not record:
+            return {
+                "org_id": org_id,
+                "retention_days": 30,
+                "zero_data_retention": True,
+                "updated_at": None,
+            }
+        return dict(record)
+
+    async def _mem_upsert_org_settings_async(
+        org_id="org_dev_default", retention_days=None, zero_data_retention=None
+    ):
+        from datetime import datetime, timezone
+        record = _MEM_ORG_SETTINGS.get(org_id) or {
+            "org_id": org_id,
+            "retention_days": 30,
+            "zero_data_retention": True,
+            "updated_at": None,
+        }
+        if retention_days is not None:
+            record["retention_days"] = int(retention_days)
+        if zero_data_retention is not None:
+            record["zero_data_retention"] = bool(zero_data_retention)
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _MEM_ORG_SETTINGS[org_id] = record
+        return dict(record)
+
+    async def _mem_get_notes_for_audio_cleanup_async():
+        return [
+            {
+                "id": n["id"],
+                "org_id": n["org_id"],
+                "audio_public_id": n.get("audio_public_id", ""),
+                "audio_path": n.get("audio_path", ""),
+                "created_at": n.get("created_at"),
+            }
+            for n in _MEM_NOTES.values()
+            if n.get("audio_public_id") or n.get("audio_path")
+        ]
+
+    async def _mem_clear_note_audio_async(note_id, org_id="org_dev_default"):
+        n = _MEM_NOTES.get(note_id)
+        if not n or n["org_id"] != org_id:
+            return False
+        n["audio_public_id"] = ""
+        n["audio_path"] = ""
+        return True
+
     async def _mem_add_note_to_vector_db_async(
         note_id, title, transcript, created_at, summary="", utterances=None,
         org_id="org_dev_default", user_id="user_dev_default"
@@ -297,6 +443,17 @@ if not _USE_LIVE_SUPABASE:
     _db_mod.save_intelligence_alerts_async = _mem_save_intelligence_alerts_async
     _db_mod.get_intelligence_alerts_async = _mem_get_intelligence_alerts_async
     _db_mod.update_alert_status_async = _mem_update_alert_status_async
+    _db_mod.update_note_speaker_map_async = _mem_update_note_speaker_map_async
+    _db_mod.get_commitment_by_id_async = _mem_get_commitment_by_id_async
+    _db_mod.update_commitment_verification_async = _mem_update_commitment_verification_async
+    _db_mod.create_share_link_async = _mem_create_share_link_async
+    _db_mod.get_share_link_by_token_async = _mem_get_share_link_by_token_async
+    _db_mod.revoke_share_links_for_note_async = _mem_revoke_share_links_for_note_async
+    _db_mod.get_org_settings_async = _mem_get_org_settings_async
+    _db_mod.upsert_org_settings_async = _mem_upsert_org_settings_async
+    _db_mod.get_notes_for_audio_cleanup_async = _mem_get_notes_for_audio_cleanup_async
+    _db_mod.has_active_share_link_async = _mem_has_active_share_link_async
+    _db_mod.clear_note_audio_async = _mem_clear_note_audio_async
 
     _vs_mod.add_note_to_vector_db_async = _mem_add_note_to_vector_db_async
     _vs_mod.semantic_search_async = _mem_semantic_search_async
@@ -317,9 +474,22 @@ if not _USE_LIVE_SUPABASE:
     _main_mod.save_intelligence_alerts_async = _mem_save_intelligence_alerts_async
     _main_mod.get_intelligence_alerts_async = _mem_get_intelligence_alerts_async
     _main_mod.update_alert_status_async = _mem_update_alert_status_async
+    _main_mod.update_note_speaker_map_async = _mem_update_note_speaker_map_async
+    _main_mod.get_commitment_by_id_async = _mem_get_commitment_by_id_async
+    _main_mod.update_commitment_verification_async = _mem_update_commitment_verification_async
+    _main_mod.create_share_link_async = _mem_create_share_link_async
+    _main_mod.get_share_link_by_token_async = _mem_get_share_link_by_token_async
+    _main_mod.revoke_share_links_for_note_async = _mem_revoke_share_links_for_note_async
+    _main_mod.get_org_settings_async = _mem_get_org_settings_async
+    _main_mod.upsert_org_settings_async = _mem_upsert_org_settings_async
     _main_mod.add_note_to_vector_db_async = _mem_add_note_to_vector_db_async
     _main_mod.semantic_search_async = _mem_semantic_search_async
     _main_mod.delete_note_from_vector_db_async = _mem_delete_note_from_vector_db_async
+
+    _worker_mod.get_org_settings_async = _mem_get_org_settings_async
+    _worker_mod.get_notes_for_audio_cleanup_async = _mem_get_notes_for_audio_cleanup_async
+    _worker_mod.has_active_share_link_async = _mem_has_active_share_link_async
+    _worker_mod.clear_note_audio_async = _mem_clear_note_audio_async
 
 init_db()
 client = TestClient(app)
@@ -1113,3 +1283,371 @@ def test_cloudinary_local_fallback():
     assert params["local_fallback"] is True
     assert params["upload_url"] == ""
     assert params["effective_public_id"] == "vocalis/org-42/note-42"
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: B2B/B2B2C safeguards & endpoints
+# ---------------------------------------------------------------------------
+
+def _fake_cloudinary_upload(raw_bytes, org_id, note_id, ext):
+    """Deterministic Cloudinary upload stub that returns a tenant public_id."""
+    public_id = f"vocalis/{org_id}/{note_id}"
+    return public_id, f"https://res.cloudinary.com/demo/video/upload/{public_id}"
+
+
+def _phase3a_note_payload(title="Phase 3A Meeting"):
+    return {
+        "title": title,
+        "transcript": "Speaker 1: We decided to approve the client proposal.",
+        "summary": "Client proposal approved.",
+        "utterances": [
+            {
+                "speaker": "Speaker 1",
+                "start": 5.0,
+                "end": 15.0,
+                "text": "We decided to approve the client proposal.",
+            }
+        ],
+        "commitments": [
+            {
+                "owner": "Team",
+                "commitment_text": "Approve the client proposal",
+                "item_type": "decision",
+                "speaker": "Speaker 1",
+                "start_time": 5.0,
+            }
+        ],
+    }
+
+
+def _create_phase3a_note(title="Phase 3A Meeting", with_audio=False):
+    payload = _phase3a_note_payload(title)
+    if with_audio:
+        payload["audio_base64"] = base64.b64encode(b"RIFF-phase3a-audio").decode("utf-8")
+        payload["audio_ext"] = "wav"
+        with patch("backend.main.upload_audio_bytes", side_effect=_fake_cloudinary_upload):
+            response = client.post("/api/notes", json=payload)
+    else:
+        response = client.post("/api/notes", json=payload)
+    assert response.status_code == 200, response.text
+    return response.json()["note_id"]
+
+
+# 22. CORS explicitly allows the upcoming Next.js dev origins
+def test_cors_allows_nextjs_dev_origins():
+    for origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        response = client.options(
+            "/api/notes",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers.get("access-control-allow-origin") == origin
+
+
+# 23. PATCH /api/notes/{id}/speakers stores resolved names and is org-scoped
+def test_patch_note_speakers_resolves_names_and_is_org_scoped():
+    note_id = _create_phase3a_note("Speaker Resolution")
+    try:
+        res = client.patch(
+            f"/api/notes/{note_id}/speakers",
+            json={"speaker_map": {"Speaker 1": "Alice", "Speaker 2": "Bob"}},
+        )
+        assert res.status_code == 200
+        assert res.json()["speaker_map"] == {"Speaker 1": "Alice", "Speaker 2": "Bob"}
+
+        detail = client.get(f"/api/notes/{note_id}").json()
+        assert detail["speaker_map"] == {"Speaker 1": "Alice", "Speaker 2": "Bob"}
+
+        other_org = f"org_speakers_{uuid4().hex[:8]}"
+
+        async def _other_tenant():
+            return other_org, "user_other"
+
+        app.dependency_overrides[get_current_tenant] = _other_tenant
+        try:
+            denied = client.patch(
+                f"/api/notes/{note_id}/speakers",
+                json={"speaker_map": {"Speaker 1": "Mallory"}},
+            )
+            assert denied.status_code == 404
+        finally:
+            app.dependency_overrides.pop(get_current_tenant, None)
+    finally:
+        client.delete(f"/api/notes/{note_id}")
+
+
+# 24. PATCH /api/commitments/{id}/verify toggles the human verification stamp
+def test_commitment_verification_toggle_stamps_clerk_user_id():
+    note_id = _create_phase3a_note("Decision Verification")
+    try:
+        commitment = next(c for c in get_commitments() if c["note_id"] == note_id)
+
+        res = client.patch(f"/api/commitments/{commitment['id']}/verify")
+        assert res.status_code == 200
+        assert res.json()["verified"] is True
+        assert res.json()["verified_by"] == "user_dev_default"
+
+        stored = next(c for c in get_commitments() if c["id"] == commitment["id"])
+        assert stored["verified"] is True
+        assert stored["verified_by"] == "user_dev_default"
+
+        toggle_off = client.patch(
+            f"/api/commitments/{commitment['id']}/verify", json={"verified": False}
+        )
+        assert toggle_off.status_code == 200
+        assert toggle_off.json()["verified"] is False
+        assert toggle_off.json()["verified_by"] is None
+
+        missing = client.patch("/api/commitments/does-not-exist/verify")
+        assert missing.status_code == 404
+    finally:
+        client.delete(f"/api/notes/{note_id}")
+
+
+# 25. org:member is blocked from all admin-only mutations
+def test_org_member_forbidden_from_admin_actions():
+    note_id = _create_phase3a_note("Admin Guard")
+    try:
+        admin_share = client.post(f"/api/notes/{note_id}/share", json={"hide_transcript": True})
+        assert admin_share.status_code == 200
+
+        async def _member_role():
+            return "org:member"
+
+        app.dependency_overrides[get_current_org_role] = _member_role
+        try:
+            assert client.delete(f"/api/notes/{note_id}").status_code == 403
+            assert client.post(f"/api/notes/{note_id}/share", json={}).status_code == 403
+            assert client.delete(f"/api/notes/{note_id}/share").status_code == 403
+            assert client.get("/api/org/settings").status_code == 403
+            assert (
+                client.put("/api/org/settings", json={"retention_days": 7}).status_code == 403
+            )
+        finally:
+            app.dependency_overrides.pop(get_current_org_role, None)
+
+        # Admins retain access.
+        assert client.delete(f"/api/notes/{note_id}/share").status_code == 200
+        assert client.delete(f"/api/notes/{note_id}").status_code == 200
+    finally:
+        client.delete(f"/api/notes/{note_id}")
+
+
+# 26. hide_transcript=true exposes only trimmed clips for verified decisions
+def test_share_link_hide_transcript_returns_only_trimmed_clips():
+    note_id = _create_phase3a_note("Trimmed Share", with_audio=True)
+    try:
+        assert (
+            client.patch(
+                f"/api/notes/{note_id}/speakers",
+                json={"speaker_map": {"Speaker 1": "Alice"}},
+            ).status_code
+            == 200
+        )
+        commitment = next(c for c in get_commitments() if c["note_id"] == note_id)
+        assert client.patch(f"/api/commitments/{commitment['id']}/verify").status_code == 200
+
+        share = client.post(
+            f"/api/notes/{note_id}/share",
+            json={"hide_transcript": True, "expires_in_days": 7},
+        )
+        assert share.status_code == 200
+        token = share.json()["token"]
+        assert share.json()["hide_transcript"] is True
+
+        public = client.get(f"/api/public/share/{token}")
+        assert public.status_code == 200
+        body = public.json()
+
+        assert body["hide_transcript"] is True
+        assert body["speaker_map"] == {"Speaker 1": "Alice"}
+        assert body["decisions"][0]["speaker_name"] == "Alice"
+
+        # Full recording identifiers/URLs and the transcript must not leak.
+        assert "audio_public_id" not in body["audio"]
+        assert "audio_url" not in body["audio"]
+        assert "transcript" not in body
+
+        clips = body["audio"]["clips"]
+        assert len(clips) == 1
+        assert clips[0]["commitment_id"] == commitment["id"]
+        assert "so_5" in clips[0]["url"]
+        assert "eo_15" in clips[0]["url"]
+        assert "vocalis/" in clips[0]["url"]
+    finally:
+        client.delete(f"/api/notes/{note_id}")
+
+
+# 27. Share links can be revoked, expire, and reject unknown tokens
+def test_share_link_revocation_expiry_and_unknown_token():
+    note_id = _create_phase3a_note("Share Lifecycle", with_audio=True)
+    try:
+        commitment = next(c for c in get_commitments() if c["note_id"] == note_id)
+        client.patch(f"/api/commitments/{commitment['id']}/verify")
+
+        visible_share = client.post(
+            f"/api/notes/{note_id}/share", json={"hide_transcript": False}
+        )
+        visible_token = visible_share.json()["token"]
+
+        public = client.get(f"/api/public/share/{visible_token}")
+        assert public.status_code == 200
+        body = public.json()
+        assert body["audio"]["hide_transcript"] is False
+        assert body["audio"]["audio_public_id"].startswith("vocalis/")
+        assert "transcript" in body
+
+        revoke = client.delete(f"/api/notes/{note_id}/share")
+        assert revoke.status_code == 200
+        assert revoke.json()["revoked"] >= 1
+        assert client.get(f"/api/public/share/{visible_token}").status_code == 410
+
+        expired_share = client.post(
+            f"/api/notes/{note_id}/share",
+            json={"expires_at": "2000-01-01T00:00:00+00:00"},
+        )
+        expired_token = expired_share.json()["token"]
+        assert client.get(f"/api/public/share/{expired_token}").status_code == 410
+
+        assert client.get("/api/public/share/unknown-token").status_code == 404
+    finally:
+        client.delete(f"/api/notes/{note_id}")
+
+
+# 28. Org privacy settings default, update, and validate retention_days
+def test_org_settings_get_and_update():
+    org_id = f"org_settings_{uuid4().hex[:8]}"
+
+    async def _tenant():
+        return org_id, "user_org_admin"
+
+    app.dependency_overrides[get_current_tenant] = _tenant
+    try:
+        defaults = client.get("/api/org/settings")
+        assert defaults.status_code == 200
+        assert defaults.json()["retention_days"] == 30
+        assert defaults.json()["zero_data_retention"] is True
+
+        updated = client.put(
+            "/api/org/settings",
+            json={"retention_days": 7, "zero_data_retention": False},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["retention_days"] == 7
+        assert updated.json()["zero_data_retention"] is False
+
+        fetched = client.get("/api/org/settings").json()
+        assert fetched["retention_days"] == 7
+        assert fetched["zero_data_retention"] is False
+
+        invalid = client.put("/api/org/settings", json={"retention_days": 0})
+        assert invalid.status_code == 400
+    finally:
+        app.dependency_overrides.pop(get_current_tenant, None)
+
+
+# 29. Worker forwards the org zero_data_retention flag as Deepgram mip_opt_out
+def test_worker_passes_mip_opt_out_from_org_settings():
+    from backend.worker import process_meeting_audio
+
+    transcription = {
+        "transcript": "Alice will deploy the service tomorrow.",
+        "deepgram_summary": "Deployment plan.",
+        "utterances": [
+            {"speaker": "Speaker 1", "start": 0.0, "end": 2.0, "text": "Alice will deploy the service tomorrow."}
+        ],
+    }
+    analysis = {"summary": "Deployment plan.", "commitments": [], "fulfilled_commitment_ids": []}
+    transcribe = MagicMock(return_value=transcription)
+
+    with patch(
+        "backend.worker.get_note_status_async",
+        AsyncMock(return_value={"id": "note-zdr", "org_id": "org-zdr", "title": "ZDR Meeting", "created_at": "2026-01-01T00:00:00+00:00"}),
+    ), patch("backend.worker.update_note_status_async", AsyncMock(return_value=True)), patch(
+        "backend.worker._fetch_audio_bytes", AsyncMock(return_value=(b"audio-bytes", "audio/wav"))
+    ), patch(
+        "backend.worker.get_org_settings_async",
+        AsyncMock(return_value={"org_id": "org-zdr", "retention_days": 30, "zero_data_retention": True}),
+    ), patch("backend.worker.transcribe_audio", transcribe), patch(
+        "backend.worker.get_pending_commitments_async", AsyncMock(return_value=[])
+    ), patch("backend.worker.analyze_transcript", return_value=analysis), patch(
+        "backend.worker.save_note_async", AsyncMock(return_value=None)
+    ), patch("backend.worker.add_note_to_vector_db_async", AsyncMock(return_value=None)), patch(
+        "backend.worker.get_commitments_async", AsyncMock(return_value=[])
+    ), patch("backend.worker.detect_cross_meeting_intelligence", return_value=[]):
+        result = asyncio.run(
+            process_meeting_audio(
+                {},
+                "note-zdr",
+                "org-zdr",
+                "user-zdr",
+                "vocalis/org-zdr/note-zdr",
+                "https://res.cloudinary.com/test/audio.wav",
+            )
+        )
+
+    assert result["status"] == "ready"
+    transcribe.assert_called_once()
+    assert transcribe.call_args.kwargs.get("mip_opt_out") is True
+
+
+# 30. cleanup_expired_audio deletes aged audio unless an active share link exists
+def test_cleanup_expired_audio_respects_retention_and_active_share():
+    from backend.worker import cleanup_expired_audio, WorkerSettings
+
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    fresh_timestamp = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    notes = [
+        {
+            "id": "old-note",
+            "org_id": "org-1",
+            "audio_public_id": "vocalis/org-1/old-note",
+            "audio_path": "",
+            "created_at": old_timestamp,
+        },
+        {
+            "id": "shared-note",
+            "org_id": "org-1",
+            "audio_public_id": "vocalis/org-1/shared-note",
+            "audio_path": "",
+            "created_at": old_timestamp,
+        },
+        {
+            "id": "fresh-note",
+            "org_id": "org-1",
+            "audio_public_id": "vocalis/org-1/fresh-note",
+            "audio_path": "",
+            "created_at": fresh_timestamp,
+        },
+    ]
+    delete_audio = MagicMock(return_value=True)
+    clear_audio = AsyncMock(return_value=True)
+
+    async def _has_active(note_id, org_id="org_dev_default"):
+        return note_id == "shared-note"
+
+    with patch(
+        "backend.worker.get_notes_for_audio_cleanup_async", AsyncMock(return_value=notes)
+    ), patch(
+        "backend.worker.get_org_settings_async",
+        AsyncMock(return_value={"org_id": "org-1", "retention_days": 30, "zero_data_retention": True}),
+    ), patch(
+        "backend.worker.has_active_share_link_async", side_effect=_has_active
+    ), patch(
+        "backend.worker.delete_audio_object", delete_audio
+    ), patch(
+        "backend.worker.clear_note_audio_async", clear_audio
+    ):
+        result = asyncio.run(cleanup_expired_audio({}))
+
+    assert result["scanned"] == 3
+    assert result["deleted"] == ["old-note"]
+    assert "shared-note" in result["skipped_active_share"]
+    assert "fresh-note" in result["skipped_retention"]
+    delete_audio.assert_called_once_with("vocalis/org-1/old-note")
+    clear_audio.assert_awaited_once_with("old-note", org_id="org-1")
+    assert WorkerSettings.cron_jobs

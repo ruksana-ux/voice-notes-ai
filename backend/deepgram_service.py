@@ -7,7 +7,7 @@ load_dotenv()
 API_KEY = os.getenv("DEEPGRAM_API_KEY")
 
 
-def transcribe_audio(audio_bytes, content_type="audio/wav"):
+def transcribe_audio(audio_bytes, content_type="audio/wav", mip_opt_out=None):
     url = "https://api.deepgram.com/v1/listen"
 
     key = os.getenv("DEEPGRAM_API_KEY") or API_KEY
@@ -36,6 +36,12 @@ def transcribe_audio(audio_bytes, content_type="audio/wav"):
         "diarize": "true",
         "utterances": "true",
     }
+
+    # Zero Data Retention: exclude this meeting from Deepgram model improvement
+    # when the organization has zero_data_retention enabled.
+    if mip_opt_out is None:
+        mip_opt_out = os.getenv("DEEPGRAM_MIP_OPT_OUT", "true").strip().lower() in ("1", "true", "yes", "on")
+    params["mip_opt_out"] = "true" if mip_opt_out else "false"
 
     try:
         response = requests.post(

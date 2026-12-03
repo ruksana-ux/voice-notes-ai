@@ -130,3 +130,72 @@ DROP POLICY IF EXISTS note_embeddings_org_isolation ON note_embeddings;
 CREATE POLICY note_embeddings_org_isolation ON note_embeddings
     USING (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id))
     WITH CHECK (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id));
+
+-- ===========================================================================
+-- Phase 3A: B2B/B2B2C Safeguards (speaker resolution, verification, sharing,
+-- organization privacy settings & retention)
+-- ===========================================================================
+
+-- 6. Notes: resolved speaker names (e.g. {"Speaker 1": "Alice"})
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS speaker_map JSONB DEFAULT '{}'::jsonb;
+UPDATE notes SET speaker_map = '{}'::jsonb WHERE speaker_map IS NULL;
+
+-- 7. Commitments: raw diarization speaker id + human verification stamp
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS speaker_id TEXT;
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS verified BOOLEAN DEFAULT FALSE;
+ALTER TABLE commitments ADD COLUMN IF NOT EXISTS verified_by TEXT;
+UPDATE commitments SET verified = FALSE WHERE verified IS NULL;
+CREATE INDEX IF NOT EXISTS idx_commitments_org_verified
+    ON commitments (org_id, verified);
+
+-- 8. B2B2C client share links (tokenized, read-only public access)
+CREATE TABLE IF NOT EXISTS share_links (
+    id TEXT PRIMARY KEY,
+    note_id TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE,
+    hide_transcript BOOLEAN DEFAULT FALSE,
+    expires_at TIMESTAMPTZ,
+    revoked BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS hide_transcript BOOLEAN DEFAULT FALSE;
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS revoked BOOLEAN DEFAULT FALSE;
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+UPDATE share_links SET revoked = FALSE WHERE revoked IS NULL;
+UPDATE share_links SET hide_transcript = FALSE WHERE hide_transcript IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_share_links_org_note
+    ON share_links (org_id, note_id);
+CREATE INDEX IF NOT EXISTS idx_share_links_token
+    ON share_links (token);
+
+-- 9. Organization privacy & retention settings
+CREATE TABLE IF NOT EXISTS org_settings (
+    org_id TEXT PRIMARY KEY,
+    retention_days INTEGER DEFAULT 30,
+    zero_data_retention BOOLEAN DEFAULT TRUE,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS retention_days INTEGER DEFAULT 30;
+ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS zero_data_retention BOOLEAN DEFAULT TRUE;
+ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+UPDATE org_settings SET retention_days = 30 WHERE retention_days IS NULL;
+UPDATE org_settings SET zero_data_retention = TRUE WHERE zero_data_retention IS NULL;
+
+-- 10. Row-Level Security for the Phase 3A tables
+ALTER TABLE share_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE org_settings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS share_links_org_isolation ON share_links;
+CREATE POLICY share_links_org_isolation ON share_links
+    USING (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id))
+    WITH CHECK (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id));
+
+DROP POLICY IF EXISTS org_settings_org_isolation ON org_settings;
+CREATE POLICY org_settings_org_isolation ON org_settings
+    USING (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id))
+    WITH CHECK (org_id = COALESCE(NULLIF(current_setting('app.current_org_id', true), ''), org_id));

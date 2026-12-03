@@ -358,6 +358,7 @@ async def sync_note_commitments_async(
                 "deadline": "No deadline",
                 "status": "pending",
                 "speaker": "Speaker 1",
+                "speaker_id": "Speaker 1",
                 "start_time": 0.0,
                 "created_at": str(created_at),
             })
@@ -389,6 +390,7 @@ async def sync_note_commitments_async(
                 "deadline": deadline,
                 "status": status,
                 "speaker": speaker,
+                "speaker_id": str(itm.get("speaker_id") or speaker),
                 "start_time": start_t,
                 "created_at": str(created_at),
             })
@@ -404,8 +406,8 @@ async def sync_note_commitments_async(
                 await session.execute(
                     text("""
                         INSERT INTO commitments
-                        (id, org_id, user_id, note_id, note_title, owner, commitment_text, item_type, deadline, status, speaker, start_time, created_at)
-                        VALUES (:id, :org_id, :user_id, :note_id, :note_title, :owner, :commitment_text, :item_type, :deadline, :status, :speaker, :start_time, :created_at)
+                        (id, org_id, user_id, note_id, note_title, owner, commitment_text, item_type, deadline, status, speaker, speaker_id, start_time, created_at)
+                        VALUES (:id, :org_id, :user_id, :note_id, :note_title, :owner, :commitment_text, :item_type, :deadline, :status, :speaker, :speaker_id, :start_time, :created_at)
                         ON CONFLICT (id) DO UPDATE SET
                             org_id = EXCLUDED.org_id,
                             user_id = EXCLUDED.user_id,
@@ -417,6 +419,7 @@ async def sync_note_commitments_async(
                             deadline = EXCLUDED.deadline,
                             status = EXCLUDED.status,
                             speaker = EXCLUDED.speaker,
+                            speaker_id = EXCLUDED.speaker_id,
                             start_time = EXCLUDED.start_time,
                             created_at = EXCLUDED.created_at
                     """),
@@ -546,6 +549,17 @@ def _hydrate_note_row(d: Dict[str, Any]) -> Dict[str, Any]:
         d["utterances"] = json.loads(d.get("utterances_json") or "[]")
     except Exception:
         d["utterances"] = []
+
+    speaker_map = d.get("speaker_map")
+    if isinstance(speaker_map, str):
+        try:
+            speaker_map = json.loads(speaker_map or "{}")
+        except Exception:
+            speaker_map = {}
+    if not isinstance(speaker_map, dict):
+        speaker_map = {}
+    d["speaker_map"] = speaker_map
+
     if not d.get("status"):
         d["status"] = "ready"
     if not d.get("audio_url"):
@@ -844,3 +858,390 @@ async def delete_alerts_by_note_id_async(note_id: str, org_id: str = DEFAULT_ORG
 
 def delete_alerts_by_note_id(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
     return _run_sync(delete_alerts_by_note_id_async(note_id, org_id=org_id))
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: Speaker resolution, verification, share links & org settings
+# ---------------------------------------------------------------------------
+
+def _coerce_datetime(value: Any) -> Optional[datetime]:
+    """Normalizes datetimes / ISO strings into timezone-aware UTC datetimes."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _isoformat(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    return value
+
+
+def _hydrate_share_link(row: Dict[str, Any]) -> Dict[str, Any]:
+    d = dict(row)
+    d["expires_at"] = _isoformat(d.get("expires_at"))
+    d["created_at"] = _isoformat(d.get("created_at"))
+    d["hide_transcript"] = bool(d.get("hide_transcript"))
+    d["revoked"] = bool(d.get("revoked"))
+    return d
+
+
+def _hydrate_org_settings(row: Optional[Dict[str, Any]], org_id: str) -> Dict[str, Any]:
+    if not row:
+        return {
+            "org_id": str(org_id),
+            "retention_days": 30,
+            "zero_data_retention": True,
+            "updated_at": None,
+        }
+    d = dict(row)
+    if d.get("retention_days") is None:
+        d["retention_days"] = 30
+    else:
+        d["retention_days"] = int(d["retention_days"])
+    if d.get("zero_data_retention") is None:
+        d["zero_data_retention"] = True
+    else:
+        d["zero_data_retention"] = bool(d["zero_data_retention"])
+    d["updated_at"] = _isoformat(d.get("updated_at"))
+    d["org_id"] = str(d.get("org_id") or org_id)
+    return d
+
+
+async def update_note_speaker_map_async(
+    note_id: str,
+    speaker_map: Dict[str, str],
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    """Persists the human-readable speaker label mapping for a note (org-scoped)."""
+    payload = json.dumps(speaker_map or {})
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE notes
+                    SET speaker_map = CAST(:speaker_map AS JSONB)
+                    WHERE id = :id AND org_id = :org_id
+                """),
+                {"speaker_map": payload, "id": str(note_id), "org_id": str(org_id)},
+            )
+            return (res.rowcount or 0) > 0
+
+
+def update_note_speaker_map(
+    note_id: str,
+    speaker_map: Dict[str, str],
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    return _run_sync(update_note_speaker_map_async(note_id, speaker_map, org_id=org_id))
+
+
+async def get_commitment_by_id_async(
+    commitment_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> Optional[Dict[str, Any]]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("SELECT * FROM commitments WHERE id = :id AND org_id = :org_id"),
+                {"id": str(commitment_id), "org_id": str(org_id)},
+            )
+            row = res.mappings().first()
+            return dict(row) if row else None
+
+
+def get_commitment_by_id(
+    commitment_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> Optional[Dict[str, Any]]:
+    return _run_sync(get_commitment_by_id_async(commitment_id, org_id=org_id))
+
+
+async def update_commitment_verification_async(
+    commitment_id: str,
+    verified: bool,
+    verified_by: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    """Stamps or clears human verification for a commitment/decision (org-scoped)."""
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE commitments
+                    SET verified = :verified,
+                        verified_by = :verified_by
+                    WHERE id = :id AND org_id = :org_id
+                """),
+                {
+                    "verified": bool(verified),
+                    "verified_by": str(verified_by) if verified_by else None,
+                    "id": str(commitment_id),
+                    "org_id": str(org_id),
+                },
+            )
+            return (res.rowcount or 0) > 0
+
+
+def update_commitment_verification(
+    commitment_id: str,
+    verified: bool,
+    verified_by: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    return _run_sync(
+        update_commitment_verification_async(
+            commitment_id, verified, verified_by=verified_by, org_id=org_id
+        )
+    )
+
+
+async def create_share_link_async(
+    note_id: str,
+    org_id: str,
+    token: str,
+    hide_transcript: bool = False,
+    expires_at: Any = None,
+) -> Dict[str, Any]:
+    """Creates a B2B2C public share token for a note."""
+    link_id = str(uuid4())
+    expires_dt = _coerce_datetime(expires_at)
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    INSERT INTO share_links
+                        (id, note_id, org_id, token, hide_transcript, expires_at, revoked, created_at)
+                    VALUES
+                        (:id, :note_id, :org_id, :token, :hide_transcript, :expires_at, FALSE, NOW())
+                    RETURNING *
+                """),
+                {
+                    "id": link_id,
+                    "note_id": str(note_id),
+                    "org_id": str(org_id),
+                    "token": str(token),
+                    "hide_transcript": bool(hide_transcript),
+                    "expires_at": expires_dt,
+                },
+            )
+            row = res.mappings().first()
+            return _hydrate_share_link(dict(row)) if row else {
+                "id": link_id,
+                "note_id": str(note_id),
+                "org_id": str(org_id),
+                "token": str(token),
+                "hide_transcript": bool(hide_transcript),
+                "expires_at": _isoformat(expires_dt),
+                "revoked": False,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+
+def create_share_link(
+    note_id: str,
+    org_id: str,
+    token: str,
+    hide_transcript: bool = False,
+    expires_at: Any = None,
+) -> Dict[str, Any]:
+    return _run_sync(
+        create_share_link_async(
+            note_id, org_id, token, hide_transcript=hide_transcript, expires_at=expires_at
+        )
+    )
+
+
+async def get_share_link_by_token_async(token: str) -> Optional[Dict[str, Any]]:
+    """
+    Public lookup by opaque token. Deliberately does not set `app.current_org_id`
+    so the token itself authorizes read-only access to its linked note.
+    """
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            res = await session.execute(
+                text("SELECT * FROM share_links WHERE token = :token"),
+                {"token": str(token)},
+            )
+            row = res.mappings().first()
+            return _hydrate_share_link(dict(row)) if row else None
+
+
+def get_share_link_by_token(token: str) -> Optional[Dict[str, Any]]:
+    return _run_sync(get_share_link_by_token_async(token))
+
+
+async def revoke_share_links_for_note_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> int:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE share_links
+                    SET revoked = TRUE
+                    WHERE note_id = :note_id AND org_id = :org_id AND revoked = FALSE
+                """),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            return res.rowcount or 0
+
+
+def revoke_share_links_for_note(note_id: str, org_id: str = DEFAULT_ORG_ID) -> int:
+    return _run_sync(revoke_share_links_for_note_async(note_id, org_id=org_id))
+
+
+async def has_active_share_link_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    """True when the note has a non-revoked, non-expired public share link."""
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    SELECT 1 FROM share_links
+                    WHERE note_id = :note_id
+                      AND org_id = :org_id
+                      AND revoked = FALSE
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    LIMIT 1
+                """),
+                {"note_id": str(note_id), "org_id": str(org_id)},
+            )
+            return res.first() is not None
+
+
+async def get_org_settings_async(org_id: str = DEFAULT_ORG_ID) -> Dict[str, Any]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("SELECT * FROM org_settings WHERE org_id = :org_id"),
+                {"org_id": str(org_id)},
+            )
+            row = res.mappings().first()
+            return _hydrate_org_settings(dict(row) if row else None, org_id)
+
+
+def get_org_settings(org_id: str = DEFAULT_ORG_ID) -> Dict[str, Any]:
+    return _run_sync(get_org_settings_async(org_id=org_id))
+
+
+async def upsert_org_settings_async(
+    org_id: str = DEFAULT_ORG_ID,
+    retention_days: Optional[int] = None,
+    zero_data_retention: Optional[bool] = None,
+) -> Dict[str, Any]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    INSERT INTO org_settings
+                        (org_id, retention_days, zero_data_retention, updated_at)
+                    VALUES
+                        (:org_id, COALESCE(:retention_days, 30), COALESCE(:zero_data_retention, TRUE), NOW())
+                    ON CONFLICT (org_id) DO UPDATE SET
+                        retention_days = COALESCE(:retention_days, org_settings.retention_days),
+                        zero_data_retention = COALESCE(:zero_data_retention, org_settings.zero_data_retention),
+                        updated_at = NOW()
+                    RETURNING *
+                """),
+                {
+                    "org_id": str(org_id),
+                    "retention_days": int(retention_days) if retention_days is not None else None,
+                    "zero_data_retention": bool(zero_data_retention) if zero_data_retention is not None else None,
+                },
+            )
+            row = res.mappings().first()
+            return _hydrate_org_settings(dict(row) if row else None, org_id)
+
+
+def upsert_org_settings(
+    org_id: str = DEFAULT_ORG_ID,
+    retention_days: Optional[int] = None,
+    zero_data_retention: Optional[bool] = None,
+) -> Dict[str, Any]:
+    return _run_sync(
+        upsert_org_settings_async(
+            org_id=org_id,
+            retention_days=retention_days,
+            zero_data_retention=zero_data_retention,
+        )
+    )
+
+
+async def get_notes_for_audio_cleanup_async() -> List[Dict[str, Any]]:
+    """
+    Cross-tenant retention scan used by the ARQ cron. Reads every note that
+    still has an audio asset; the worker then applies each org's retention policy.
+    """
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            res = await session.execute(
+                text("""
+                    SELECT id, org_id, audio_public_id, audio_path, created_at
+                    FROM notes
+                    WHERE COALESCE(audio_public_id, '') <> '' OR COALESCE(audio_path, '') <> ''
+                """)
+            )
+            return [dict(r) for r in res.mappings().all()]
+
+
+def get_notes_for_audio_cleanup() -> List[Dict[str, Any]]:
+    return _run_sync(get_notes_for_audio_cleanup_async())
+
+
+async def clear_note_audio_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+) -> bool:
+    """Removes audio references after retention cleanup while keeping the transcript."""
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("""
+                    UPDATE notes
+                    SET audio_public_id = '', audio_path = ''
+                    WHERE id = :id AND org_id = :org_id
+                """),
+                {"id": str(note_id), "org_id": str(org_id)},
+            )
+            return (res.rowcount or 0) > 0
+
+
+def clear_note_audio(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
+    return _run_sync(clear_note_audio_async(note_id, org_id=org_id))

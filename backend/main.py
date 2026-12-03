@@ -1,15 +1,17 @@
 import asyncio
 import base64
 import os
+import secrets
 from contextlib import asynccontextmanager
 from typing import List, Optional, Any, Tuple
 from uuid import uuid4
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .auth import get_current_tenant
+from .auth import TenantContext, get_current_tenant, require_org_admin
 from .database import (
     init_db_async,
     save_note_async,
@@ -25,6 +27,14 @@ from .database import (
     save_intelligence_alerts_async,
     get_intelligence_alerts_async,
     update_alert_status_async,
+    update_note_speaker_map_async,
+    get_commitment_by_id_async,
+    update_commitment_verification_async,
+    create_share_link_async,
+    get_share_link_by_token_async,
+    revoke_share_links_for_note_async,
+    get_org_settings_async,
+    upsert_org_settings_async,
 )
 from .deepgram_service import transcribe_audio
 from .vector_store import (
@@ -43,6 +53,7 @@ from .storage_cloudinary import (
     delete_audio_object,
     generate_signed_upload_params,
     get_audio_playback_url,
+    get_trimmed_audio_url,
     upload_audio_bytes,
 )
 from .worker import enqueue_meeting_processing, process_meeting_audio
@@ -62,6 +73,20 @@ app = FastAPI(
     title="Deepgram AI Voice Assistant",
     version="4.0",
     lifespan=lifespan,
+)
+
+# Next.js frontend (localhost:3000) and the Streamlit dev UI (8501).
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8501",
+        "http://127.0.0.1:8501",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -534,9 +559,9 @@ async def search_voice_notes(
 @app.delete("/api/notes/{note_id}")
 async def delete_voice_note(
     note_id: str,
-    tenant: Tuple[str, str] = Depends(get_current_tenant),
+    context: TenantContext = Depends(require_org_admin),
 ):
-    org_id, _user_id = tenant
+    org_id = context.org_id
     deleted = await delete_note_async(note_id, org_id=org_id)
     if not deleted:
         raise HTTPException(
@@ -664,3 +689,302 @@ async def patch_intelligence_alert(
         "id": alert_id,
         "status": new_status.lower(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: Speaker resolution, verification, B2B2C sharing & privacy settings
+# ---------------------------------------------------------------------------
+
+def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+class SpeakerMapRequest(BaseModel):
+    speaker_map: dict[str, str]
+
+
+@app.patch("/notes/{note_id}/speakers")
+@app.patch("/api/notes/{note_id}/speakers")
+async def update_note_speakers(
+    note_id: str,
+    req: SpeakerMapRequest,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    """Stores human-readable speaker names (e.g. Speaker 1 -> Alice) for a note."""
+    org_id, _user_id = tenant
+    note = await get_note_by_id_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found.")
+
+    clean_map = {
+        str(label).strip(): str(name).strip()
+        for label, name in (req.speaker_map or {}).items()
+        if str(label).strip() and str(name).strip()
+    }
+    updated = await update_note_speaker_map_async(note_id, clean_map, org_id=org_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Note not found.")
+
+    return {
+        "message": "Speaker map updated successfully",
+        "note_id": note_id,
+        "speaker_map": clean_map,
+    }
+
+
+class CommitmentVerifyRequest(BaseModel):
+    verified: Optional[bool] = None
+
+
+@app.patch("/commitments/{commitment_id}/verify")
+@app.patch("/api/commitments/{commitment_id}/verify")
+async def verify_commitment(
+    commitment_id: str,
+    req: Optional[CommitmentVerifyRequest] = None,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    """Toggles the human verification stamp on a commitment/decision."""
+    org_id, user_id = tenant
+    current = await get_commitment_by_id_async(commitment_id, org_id=org_id)
+    if not current:
+        current = next(
+            (c for c in await get_commitments_async(org_id=org_id) if c.get("id") == commitment_id),
+            None,
+        )
+    if not current:
+        raise HTTPException(status_code=404, detail="Commitment not found.")
+
+    if req is not None and req.verified is not None:
+        new_verified = bool(req.verified)
+    else:
+        new_verified = not bool(current.get("verified"))
+
+    verified_by = user_id if new_verified else None
+    updated = await update_commitment_verification_async(
+        commitment_id,
+        new_verified,
+        verified_by=verified_by,
+        org_id=org_id,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Commitment not found.")
+
+    return {
+        "message": "Commitment verification updated successfully",
+        "id": commitment_id,
+        "verified": new_verified,
+        "verified_by": verified_by,
+    }
+
+
+class ShareLinkRequest(BaseModel):
+    hide_transcript: bool = False
+    expires_at: Optional[str] = None
+    expires_in_days: Optional[int] = None
+
+
+@app.post("/notes/{note_id}/share")
+@app.post("/api/notes/{note_id}/share")
+async def create_note_share_link(
+    note_id: str,
+    req: Optional[ShareLinkRequest] = None,
+    context: TenantContext = Depends(require_org_admin),
+):
+    """Creates a B2B2C client share token for a note (admin only)."""
+    org_id = context.org_id
+    note = await get_note_by_id_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found.")
+
+    hide_transcript = bool(req.hide_transcript) if req else False
+    expires_at: Optional[datetime] = None
+    if req and req.expires_at:
+        try:
+            expires_at = _parse_iso_datetime(req.expires_at)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="expires_at must be an ISO-8601 timestamp.")
+    elif req and req.expires_in_days is not None:
+        if req.expires_in_days < 0:
+            raise HTTPException(status_code=400, detail="expires_in_days cannot be negative.")
+        expires_at = datetime.now(timezone.utc) + timedelta(days=req.expires_in_days)
+
+    token = secrets.token_urlsafe(32)
+    link = await create_share_link_async(
+        note_id=note_id,
+        org_id=org_id,
+        token=token,
+        hide_transcript=hide_transcript,
+        expires_at=expires_at,
+    )
+
+    return {
+        "message": "Share link created successfully",
+        "note_id": note_id,
+        "token": token,
+        "share_url": f"/api/public/share/{token}",
+        "hide_transcript": hide_transcript,
+        "expires_at": link.get("expires_at"),
+        "created_at": link.get("created_at"),
+    }
+
+
+@app.delete("/notes/{note_id}/share")
+@app.delete("/api/notes/{note_id}/share")
+async def revoke_note_share_link(
+    note_id: str,
+    context: TenantContext = Depends(require_org_admin),
+):
+    """Revokes every active public share token for a note (admin only)."""
+    org_id = context.org_id
+    note = await get_note_by_id_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found.")
+
+    revoked = await revoke_share_links_for_note_async(note_id, org_id=org_id)
+    return {
+        "message": "Share links revoked successfully",
+        "note_id": note_id,
+        "revoked": revoked,
+    }
+
+
+def _apply_speaker_resolution(item: dict, speaker_map: dict) -> dict:
+    resolved = dict(item)
+    label = str(resolved.get("speaker") or resolved.get("speaker_id") or "")
+    resolved["speaker_name"] = speaker_map.get(label, label or "Unknown speaker")
+    return resolved
+
+
+@app.get("/public/share/{token}")
+@app.get("/api/public/share/{token}")
+async def get_public_shared_note(token: str):
+    """
+    Unauthenticated, read-only B2B2C share view.
+
+    Returns only verified decisions, contradiction alerts, resolved speaker names
+    and audio proof. When `hide_transcript` is set, the full recording URL/id is
+    never exposed: only trimmed Cloudinary clips for verified decisions are returned.
+    """
+    link = await get_share_link_by_token_async(token)
+    if not link:
+        raise HTTPException(status_code=404, detail="Share link not found.")
+    if link.get("revoked"):
+        raise HTTPException(status_code=410, detail="Share link has been revoked.")
+
+    expires_at = link.get("expires_at")
+    if expires_at:
+        try:
+            expiry = _parse_iso_datetime(str(expires_at))
+        except ValueError:
+            expiry = None
+        if expiry is not None and expiry <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=410, detail="Share link has expired.")
+
+    note_id = str(link.get("note_id"))
+    org_id = str(link.get("org_id"))
+    note = await get_note_by_id_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Shared note not found.")
+
+    speaker_map = note.get("speaker_map") or {}
+    if not isinstance(speaker_map, dict):
+        speaker_map = {}
+
+    commitments = await get_commitments_async(note_id=note_id, org_id=org_id)
+    verified_items = [c for c in commitments if bool(c.get("verified"))]
+    decisions = [_apply_speaker_resolution(c, speaker_map) for c in verified_items]
+
+    alerts = await get_intelligence_alerts_async(note_id=note_id, org_id=org_id)
+    public_alerts = []
+    for alert in alerts:
+        if str(alert.get("status") or "active").lower() == "resolved":
+            continue
+        enriched = dict(alert)
+        enriched["old_speaker_name"] = speaker_map.get(
+            str(alert.get("old_speaker") or ""), alert.get("old_speaker")
+        )
+        enriched["new_speaker_name"] = speaker_map.get(
+            str(alert.get("new_speaker") or ""), alert.get("new_speaker")
+        )
+        public_alerts.append(enriched)
+
+    hide_transcript = bool(link.get("hide_transcript"))
+    audio_public_id = str(note.get("audio_public_id") or note.get("audio_path") or "")
+
+    audio: dict[str, Any] = {"hide_transcript": hide_transcript}
+    if hide_transcript:
+        clips = []
+        for decision in verified_items:
+            start = decision.get("start_time")
+            if start is None:
+                continue
+            end = decision.get("end_time")
+            if end is None:
+                end = float(start) + 10.0
+            clip_url = get_trimmed_audio_url(
+                audio_public_id, start, end, org_id=org_id
+            )
+            if not clip_url:
+                continue
+            clips.append(
+                {
+                    "commitment_id": decision.get("id"),
+                    "start_time": float(start),
+                    "end_time": float(end),
+                    "url": clip_url,
+                }
+            )
+        audio["clips"] = clips
+    else:
+        audio["audio_public_id"] = audio_public_id
+        audio["audio_url"] = get_audio_playback_url(audio_public_id, org_id=org_id)
+
+    response: dict[str, Any] = {
+        "note_id": note.get("id"),
+        "title": note.get("title"),
+        "created_at": note.get("created_at"),
+        "hide_transcript": hide_transcript,
+        "speaker_map": speaker_map,
+        "decisions": decisions,
+        "alerts": public_alerts,
+        "audio": audio,
+    }
+    if not hide_transcript:
+        response["transcript"] = note.get("transcript") or ""
+    return response
+
+
+class OrgSettingsRequest(BaseModel):
+    retention_days: Optional[int] = None
+    zero_data_retention: Optional[bool] = None
+
+
+@app.get("/org/settings")
+@app.get("/api/org/settings")
+async def read_org_settings(
+    context: TenantContext = Depends(require_org_admin),
+):
+    """Returns the organization's retention and zero-data-retention policy."""
+    return await get_org_settings_async(org_id=context.org_id)
+
+
+@app.put("/org/settings")
+@app.put("/api/org/settings")
+async def write_org_settings(
+    req: OrgSettingsRequest,
+    context: TenantContext = Depends(require_org_admin),
+):
+    """Updates retention_days and/or zero_data_retention (admin only)."""
+    if req.retention_days is not None and req.retention_days < 1:
+        raise HTTPException(status_code=400, detail="retention_days must be at least 1.")
+    return await upsert_org_settings_async(
+        org_id=context.org_id,
+        retention_days=req.retention_days,
+        zero_data_retention=req.zero_data_retention,
+    )

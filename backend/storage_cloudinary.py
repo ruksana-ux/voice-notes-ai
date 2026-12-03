@@ -160,6 +160,56 @@ def upload_audio_bytes(
     return str(dest), str(dest)
 
 
+def _format_cloudinary_offset(seconds: Any) -> str:
+    try:
+        value = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        value = 0.0
+    if value == int(value):
+        return str(int(value))
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def get_trimmed_audio_url(
+    public_id: Optional[str],
+    start: Any,
+    end: Any = None,
+    org_id: Optional[str] = None,
+) -> str:
+    """
+    Builds a Cloudinary trimmed clip URL (`so_<start>,eo_<end>`) for sharing
+    only the verified decision snippet instead of the full meeting recording.
+    """
+    if not public_id:
+        return ""
+    pid = str(public_id).strip()
+    if not pid or pid.startswith("http://") or pid.startswith("https://"):
+        return ""
+    if os.path.exists(pid):
+        return ""
+
+    if not pid.startswith("vocalis/") and org_id:
+        pid = build_audio_public_id(org_id, pid)
+
+    end_value = end if end is not None else float(start or 0.0) + 10.0
+    transformation = (
+        f"so_{_format_cloudinary_offset(start)},eo_{_format_cloudinary_offset(end_value)}"
+    )
+
+    if configure_cloudinary():
+        url, _options = cloudinary.utils.cloudinary_url(
+            pid,
+            resource_type="video",
+            secure=True,
+            transformation=transformation,
+        )
+        return url
+
+    # Deterministic offline fallback so unit tests and local demos still get a URL.
+    cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip() or "demo"
+    return f"https://res.cloudinary.com/{cloud_name}/video/upload/{transformation}/{pid}"
+
+
 def delete_audio_object(public_id: Optional[str]) -> bool:
     """
     Deletes an audio asset from Cloudinary (resource_type='video') or local fallback disk

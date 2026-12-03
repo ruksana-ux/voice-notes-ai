@@ -1,8 +1,12 @@
+import asyncio
+import json
 import os
 import math
 import base64
+import tempfile
+from pathlib import Path
 from uuid import uuid4
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -52,9 +56,9 @@ if not _USE_LIVE_SUPABASE:
 
     async def _mem_save_note_async(
         note_id, title, transcript, created_at, summary="", action_items=None,
-        audio_path="", utterances=None, org_id="org_dev_default", user_id="user_dev_default"
+        audio_path="", utterances=None, org_id="org_dev_default", user_id="user_dev_default",
+        audio_public_id="", status="ready", error_message=""
     ):
-        import json
         _MEM_NOTES[note_id] = {
             "id": note_id,
             "org_id": org_id,
@@ -65,6 +69,9 @@ if not _USE_LIVE_SUPABASE:
             "summary": summary or "",
             "action_items": action_items or [],
             "audio_path": audio_path or "",
+            "audio_public_id": audio_public_id or "",
+            "status": status or "ready",
+            "error_message": error_message or "",
             "utterances": utterances or [],
             "utterances_json": json.dumps(utterances or []),
         }
@@ -97,18 +104,78 @@ if not _USE_LIVE_SUPABASE:
 
     async def _mem_get_note_by_id_async(note_id, org_id="org_dev_default"):
         n = _MEM_NOTES.get(note_id)
-        return n if n and n["org_id"] == org_id else None
+        if not n or n["org_id"] != org_id:
+            return None
+        result = dict(n)
+        result["audio_url"] = (
+            f"https://res.cloudinary.com/demo/video/upload/{n['audio_public_id']}"
+            if n.get("audio_public_id")
+            else (n.get("audio_path") or "")
+        )
+        return result
+
+    async def _mem_create_pending_note_async(
+        note_id, org_id="org_dev_default", user_id="user_dev_default",
+        title="Untitled Recording", status="uploading", audio_public_id="",
+        audio_path="", created_at=None,
+    ):
+        from datetime import datetime, timezone
+        await _mem_save_note_async(
+            note_id, title, "", created_at or datetime.now(timezone.utc).isoformat(),
+            summary="", action_items=[], audio_path=audio_path, utterances=[],
+            org_id=org_id, user_id=user_id, audio_public_id=audio_public_id,
+            status=status,
+        )
+
+    async def _mem_update_note_status_async(
+        note_id, org_id="org_dev_default", status="processing", error_message="",
+        title=None, audio_public_id=None, audio_path=None,
+    ):
+        n = _MEM_NOTES.get(note_id)
+        if not n or n["org_id"] != org_id:
+            return False
+        n["status"] = status
+        n["error_message"] = error_message or ""
+        if title is not None:
+            n["title"] = title
+        if audio_public_id is not None:
+            n["audio_public_id"] = audio_public_id
+        if audio_path is not None:
+            n["audio_path"] = audio_path
+        return True
+
+    async def _mem_get_note_status_async(note_id, org_id="org_dev_default"):
+        n = _MEM_NOTES.get(note_id)
+        if not n or n["org_id"] != org_id:
+            return None
+        return {
+            "id": n["id"],
+            "org_id": n["org_id"],
+            "title": n["title"],
+            "status": n.get("status", "ready"),
+            "error_message": n.get("error_message", ""),
+            "audio_public_id": n.get("audio_public_id", ""),
+            "audio_path": n.get("audio_path", ""),
+            "created_at": n["created_at"],
+        }
 
     async def _mem_delete_note_async(note_id, org_id="org_dev_default"):
         n = _MEM_NOTES.get(note_id)
         if not n or n["org_id"] != org_id:
             return False
         audio_path = n.get("audio_path", "")
+        audio_public_id = n.get("audio_public_id", "")
         del _MEM_NOTES[note_id]
         for cid in [k for k, v in _MEM_COMMITMENTS.items() if v["note_id"] == note_id and v["org_id"] == org_id]:
             del _MEM_COMMITMENTS[cid]
         for aid in [k for k, v in _MEM_ALERTS.items() if v["org_id"] == org_id and (v["old_note_id"] == note_id or v["new_note_id"] == note_id)]:
             del _MEM_ALERTS[aid]
+        if audio_public_id:
+            try:
+                from backend.storage_cloudinary import delete_audio_object
+                delete_audio_object(audio_public_id)
+            except Exception:
+                pass
         if audio_path and os.path.exists(audio_path):
             os.remove(audio_path)
         return True
@@ -218,6 +285,9 @@ if not _USE_LIVE_SUPABASE:
 
     _db_mod.init_db_async = _mem_init_db_async
     _db_mod.save_note_async = _mem_save_note_async
+    _db_mod.create_pending_note_async = _mem_create_pending_note_async
+    _db_mod.update_note_status_async = _mem_update_note_status_async
+    _db_mod.get_note_status_async = _mem_get_note_status_async
     _db_mod.get_all_notes_async = _mem_get_all_notes_async
     _db_mod.get_note_by_id_async = _mem_get_note_by_id_async
     _db_mod.delete_note_async = _mem_delete_note_async
@@ -235,6 +305,10 @@ if not _USE_LIVE_SUPABASE:
 
     _main_mod.init_db_async = _mem_init_db_async
     _main_mod.save_note_async = _mem_save_note_async
+    _main_mod.create_pending_note_async = _mem_create_pending_note_async
+    _main_mod.update_note_status_async = _mem_update_note_status_async
+    _main_mod.get_note_status_async = _mem_get_note_status_async
+    _main_mod.get_note_by_id_async = _mem_get_note_by_id_async
     _main_mod.get_all_notes_async = _mem_get_all_notes_async
     _main_mod.delete_note_async = _mem_delete_note_async
     _main_mod.get_commitments_async = _mem_get_commitments_async
@@ -249,6 +323,38 @@ if not _USE_LIVE_SUPABASE:
 
 init_db()
 client = TestClient(app)
+
+
+def _fake_local_upload(raw_bytes, org_id, note_id, ext):
+    """Deterministic local upload used by legacy sync tests (no Cloudinary network)."""
+    dest = Path(tempfile.mkdtemp(prefix="vocalis_test_audio_")) / f"{note_id}.{ext}"
+    dest.write_bytes(raw_bytes)
+    return "", str(dest)
+
+
+def _delete_note(note_id):
+    """Deletes a note while keeping Cloudinary network calls out of unit tests."""
+    with patch("backend.storage_cloudinary.delete_audio_object", return_value=True):
+        return client.delete(f"/api/notes/{note_id}")
+
+
+def _signed_upload_payload(note_id, org_id="org_dev_default"):
+    return {
+        "upload_url": "https://api.cloudinary.com/v1_1/test_cloud/video/upload",
+        "signature": "test_signature",
+        "timestamp": 1700000000,
+        "api_key": "test_api_key",
+        "cloud_name": "test_cloud",
+        "folder": f"vocalis/{org_id}",
+        "public_id": str(note_id),
+        "effective_public_id": f"vocalis/{org_id}/{note_id}",
+        "resource_type": "video",
+        "local_fallback": False,
+        "note_id": str(note_id),
+        "org_id": org_id,
+        "status": "uploading",
+        "audio_public_id": f"vocalis/{org_id}/{note_id}",
+    }
 
 
 # 1. Health endpoint returns 200 OK
@@ -335,7 +441,8 @@ def test_note_save_stores_metadata_audio_and_commitments():
         "audio_ext": "wav",
     }
 
-    response = client.post("/api/notes", json=payload)
+    with patch("backend.main.upload_audio_bytes", side_effect=_fake_local_upload):
+        response = client.post("/api/notes", json=payload)
     assert response.status_code == 200
     res_data = response.json()
 
@@ -466,7 +573,8 @@ def test_delete_note_zero_orphan_cleanup():
         "audio_ext": "wav",
     }
 
-    save_res = client.post("/api/notes", json=note_data)
+    with patch("backend.main.upload_audio_bytes", side_effect=_fake_local_upload):
+        save_res = client.post("/api/notes", json=note_data)
     assert save_res.status_code == 200
     res_data = save_res.json()
     note_id = res_data["note_id"]
@@ -692,3 +800,316 @@ def test_clerk_jwt_verification_and_personal_workspace_fallback():
             p_org, p_user = resolve_tenant(f"Bearer {personal_token}")
             assert p_org == "user_solo_456"
             assert p_user == "user_solo_456"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Cloudinary signed uploads + Upstash Redis / ARQ async workers
+# ---------------------------------------------------------------------------
+
+# 12. Signed upload creates a pending note and returns Cloudinary signing params
+def test_signed_upload_creates_pending_note():
+    with patch(
+        "backend.main.generate_signed_upload_params",
+        side_effect=lambda org_id, note_id: _signed_upload_payload(note_id, org_id),
+    ):
+        response = client.post("/api/audio/signed-upload", json={"title": "Signed Upload Meeting"})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["note_id"]
+    assert data["status"] == "uploading"
+    assert data["resource_type"] == "video"
+    assert data["folder"].startswith("vocalis/")
+    assert data["audio_public_id"] == data["effective_public_id"]
+
+    note_id = data["note_id"]
+    try:
+        status_res = client.get(f"/api/notes/{note_id}/status")
+        assert status_res.status_code == 200
+        assert status_res.json()["status"] == "uploading"
+    finally:
+        _delete_note(note_id)
+
+
+# 13. /api/audio/process returns 202 immediately and enqueues the ARQ job
+def test_async_process_returns_202_and_enqueues_job():
+    with patch(
+        "backend.main.generate_signed_upload_params",
+        side_effect=lambda org_id, note_id: _signed_upload_payload(note_id, org_id),
+    ):
+        signed = client.post("/api/audio/signed-upload", json={"title": "Queued Meeting"})
+    signed_data = signed.json()
+    note_id = signed_data["note_id"]
+    org_id = signed_data["org_id"]
+    public_id = signed_data["audio_public_id"]
+
+    enqueue = AsyncMock(return_value=True)
+    try:
+        with patch("backend.main.enqueue_meeting_processing", enqueue), patch(
+            "backend.main.SYNC_PROCESSING", False
+        ):
+            response = client.post(
+                "/api/audio/process",
+                json={
+                    "note_id": note_id,
+                    "audio_public_id": public_id,
+                    "audio_url": "https://res.cloudinary.com/test/audio.wav",
+                    "title": "Queued Meeting",
+                },
+            )
+
+        assert response.status_code == 202
+        body = response.json()
+        assert body["note_id"] == note_id
+        assert body["status"] == "processing"
+        assert body["mode"] == "async"
+        enqueue.assert_awaited_once()
+        args = enqueue.await_args.args
+        assert args[0] == note_id
+        assert args[1] == org_id
+        assert args[3] == public_id
+    finally:
+        _delete_note(note_id)
+
+
+# 14. Status polling transitions to ready and detail returns the playback URL
+def test_note_status_ready_and_playback_url():
+    from backend.database import update_note_status
+
+    with patch(
+        "backend.main.generate_signed_upload_params",
+        side_effect=lambda org_id, note_id: _signed_upload_payload(note_id, org_id),
+    ):
+        signed = client.post("/api/audio/signed-upload", json={"title": "Ready Meeting"})
+    signed_data = signed.json()
+    note_id = signed_data["note_id"]
+    org_id = signed_data["org_id"]
+    public_id = signed_data["audio_public_id"]
+
+    try:
+        update_note_status(
+            note_id,
+            org_id=org_id,
+            status="ready",
+            audio_public_id=public_id,
+        )
+
+        with patch(
+            "backend.main.get_audio_playback_url",
+            return_value="https://res.cloudinary.com/test/video/upload/vocalis/ready.wav",
+        ):
+            status_res = client.get(f"/api/notes/{note_id}/status")
+        assert status_res.status_code == 200
+        status_body = status_res.json()
+        assert status_body["status"] == "ready"
+        assert status_body["audio_url"].startswith("https://res.cloudinary.com/")
+
+        detail_res = client.get(f"/api/notes/{note_id}")
+        assert detail_res.status_code == 200
+        detail = detail_res.json()
+        assert detail["id"] == note_id
+        assert "audio_url" in detail
+        assert detail["audio_public_id"] == public_id
+    finally:
+        _delete_note(note_id)
+
+
+# 15. Tenant isolation: another org cannot enqueue or read a pending note
+def test_async_process_enforces_org_isolation():
+    with patch(
+        "backend.main.generate_signed_upload_params",
+        side_effect=lambda org_id, note_id: _signed_upload_payload(note_id, org_id),
+    ):
+        signed = client.post("/api/audio/signed-upload", json={"title": "Private Meeting"})
+    signed_data = signed.json()
+    note_id = signed_data["note_id"]
+
+    other_org = f"org_other_{uuid4().hex[:8]}"
+
+    async def _other_tenant():
+        return other_org, "user_other"
+
+    app.dependency_overrides[get_current_tenant] = _other_tenant
+    try:
+        with patch("backend.main.enqueue_meeting_processing", AsyncMock(return_value=True)):
+            process_res = client.post(
+                "/api/audio/process",
+                json={"note_id": note_id, "audio_public_id": signed_data["audio_public_id"]},
+            )
+        assert process_res.status_code == 404
+
+        status_res = client.get(f"/api/notes/{note_id}/status")
+        assert status_res.status_code == 404
+    finally:
+        app.dependency_overrides.pop(get_current_tenant, None)
+        _delete_note(note_id)
+
+
+# 16. Queue failure falls back to inline processing (still 202, never blocks the client)
+def test_async_process_inline_fallback_when_queue_unavailable():
+    with patch(
+        "backend.main.generate_signed_upload_params",
+        side_effect=lambda org_id, note_id: _signed_upload_payload(note_id, org_id),
+    ):
+        signed = client.post("/api/audio/signed-upload", json={"title": "Fallback Meeting"})
+    signed_data = signed.json()
+    note_id = signed_data["note_id"]
+
+    try:
+        with patch(
+            "backend.main.enqueue_meeting_processing",
+            AsyncMock(side_effect=RuntimeError("redis down")),
+        ), patch(
+            "backend.main.process_meeting_audio",
+            AsyncMock(return_value={"status": "ready"}),
+        ), patch("backend.main.SYNC_PROCESSING", False):
+            response = client.post(
+                "/api/audio/process",
+                json={
+                    "note_id": note_id,
+                    "audio_public_id": signed_data["audio_public_id"],
+                    "audio_url": "https://res.cloudinary.com/test/audio.wav",
+                },
+            )
+
+        assert response.status_code == 202
+        assert response.json()["mode"] == "inline_fallback"
+    finally:
+        _delete_note(note_id)
+
+
+# 17. Worker marks the note ready after transcription, AI, and pgvector indexing
+def test_worker_processes_audio_to_ready():
+    from backend.worker import process_meeting_audio
+
+    transcription = {
+        "transcript": "Alice will deploy the service tomorrow.",
+        "deepgram_summary": "Deployment plan.",
+        "utterances": [
+            {"speaker": "Speaker 1", "start": 0.0, "end": 2.0, "text": "Alice will deploy the service tomorrow."}
+        ],
+    }
+    analysis = {
+        "summary": "Deployment plan.",
+        "commitments": [{"owner": "Alice", "commitment_text": "Deploy service", "item_type": "commitment"}],
+        "fulfilled_commitment_ids": ["c1"],
+    }
+    status_update = AsyncMock(return_value=True)
+
+    with patch(
+        "backend.worker.get_note_status_async",
+        AsyncMock(return_value={"id": "note-1", "org_id": "org-1", "title": "Worker Meeting", "created_at": "2026-01-01T00:00:00+00:00"}),
+    ), patch("backend.worker.update_note_status_async", status_update), patch(
+        "backend.worker._fetch_audio_bytes",
+        AsyncMock(return_value=(b"audio-bytes", "audio/wav")),
+    ), patch("backend.worker.transcribe_audio", return_value=transcription), patch(
+        "backend.worker.get_pending_commitments_async", AsyncMock(return_value=[])
+    ), patch("backend.worker.analyze_transcript", return_value=analysis), patch(
+        "backend.worker.update_commitment_status_async", AsyncMock(return_value=True)
+    ), patch("backend.worker.save_note_async", AsyncMock(return_value=None)), patch(
+        "backend.worker.add_note_to_vector_db_async", AsyncMock(return_value=None)
+    ), patch("backend.worker.get_commitments_async", AsyncMock(return_value=[])), patch(
+        "backend.worker.detect_cross_meeting_intelligence", return_value=[]
+    ), patch("backend.worker.save_intelligence_alerts_async", AsyncMock(return_value=[])):
+        result = asyncio.run(
+            process_meeting_audio(
+                {},
+                "note-1",
+                "org-1",
+                "user-1",
+                "vocalis/org-1/note-1",
+                "https://res.cloudinary.com/test/audio.wav",
+            )
+        )
+
+    assert result["status"] == "ready"
+    assert result["commitments"] == 1
+    assert status_update.await_count >= 2
+    final_kwargs = status_update.await_args.kwargs
+    assert final_kwargs["status"] == "ready"
+    assert final_kwargs["audio_public_id"] == "vocalis/org-1/note-1"
+
+
+# 18. Worker marks the note failed with error_message when the pipeline raises
+def test_worker_marks_failed_on_exception():
+    from backend.worker import process_meeting_audio
+
+    status_update = AsyncMock(return_value=True)
+
+    with patch(
+        "backend.worker.get_note_status_async",
+        AsyncMock(return_value={"id": "note-fail", "org_id": "org-1", "title": "Failing Meeting", "created_at": "2026-01-01T00:00:00+00:00"}),
+    ), patch("backend.worker.update_note_status_async", status_update), patch(
+        "backend.worker._fetch_audio_bytes",
+        AsyncMock(side_effect=RuntimeError("cloudinary download failed")),
+    ):
+        with pytest.raises(RuntimeError, match="cloudinary download failed"):
+            asyncio.run(
+                process_meeting_audio(
+                    {},
+                    "note-fail",
+                    "org-1",
+                    "user-1",
+                    "vocalis/org-1/note-fail",
+                    "https://res.cloudinary.com/test/missing.wav",
+                )
+            )
+
+    failed_calls = [c for c in status_update.await_args_list if c.kwargs.get("status") == "failed"]
+    assert failed_calls
+    assert "cloudinary download failed" in failed_calls[-1].kwargs["error_message"]
+
+
+# 19. Cloudinary signing uses api_sign_request with tenant-scoped folder/public_id
+def test_cloudinary_signed_upload_signature():
+    from backend import storage_cloudinary
+
+    with patch.object(storage_cloudinary, "configure_cloudinary", return_value=True), patch.object(
+        storage_cloudinary, "_get_cloudinary_creds", return_value=("test_cloud", "test_key", "test_secret")
+    ), patch.object(
+        storage_cloudinary.cloudinary.utils, "api_sign_request", return_value="signed_value"
+    ) as signer:
+        params = storage_cloudinary.generate_signed_upload_params("org-42", "note-42")
+
+    assert params["upload_url"] == "https://api.cloudinary.com/v1_1/test_cloud/video/upload"
+    assert params["folder"] == "vocalis/org-42"
+    assert params["public_id"] == "note-42"
+    assert params["effective_public_id"] == "vocalis/org-42/note-42"
+    assert params["signature"] == "signed_value"
+    assert params["resource_type"] == "video"
+    assert params["local_fallback"] is False
+    signed_payload, secret = signer.call_args.args
+    assert signed_payload["folder"] == "vocalis/org-42"
+    assert signed_payload["public_id"] == "note-42"
+    assert secret == "test_secret"
+
+
+# 20. Cloudinary delete_audio_object guarantees zero-orphan cleanup (and local fallback)
+def test_cloudinary_delete_audio_object_zero_orphan():
+    from backend import storage_cloudinary
+
+    with patch.object(storage_cloudinary, "configure_cloudinary", return_value=True), patch.object(
+        storage_cloudinary.cloudinary.uploader, "destroy", return_value={"result": "ok"}
+    ) as destroy:
+        assert storage_cloudinary.delete_audio_object("vocalis/org-42/note-42") is True
+
+    destroy.assert_called_once_with(
+        "vocalis/org-42/note-42", resource_type="video", invalidate=True
+    )
+
+    local_file = Path(tempfile.mkdtemp(prefix="vocalis_delete_")) / "orphan.wav"
+    local_file.write_bytes(b"orphan")
+    assert storage_cloudinary.delete_audio_object(str(local_file)) is True
+    assert not local_file.exists()
+
+
+# 21. Local fallback keeps unit tests offline when Cloudinary keys are absent
+def test_cloudinary_local_fallback():
+    from backend import storage_cloudinary
+
+    with patch.object(storage_cloudinary, "configure_cloudinary", return_value=False):
+        params = storage_cloudinary.generate_signed_upload_params("org-42", "note-42")
+
+    assert params["local_fallback"] is True
+    assert params["upload_url"] == ""
+    assert params["effective_public_id"] == "vocalis/org-42/note-42"

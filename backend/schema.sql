@@ -9,16 +9,25 @@ CREATE TABLE IF NOT EXISTS notes (
     org_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,
-    transcript TEXT NOT NULL,
+    transcript TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     summary TEXT DEFAULT '',
     action_items TEXT DEFAULT '[]',
     audio_path TEXT DEFAULT '',
+    audio_public_id TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ready',
+    error_message TEXT DEFAULT '',
     utterances_json TEXT DEFAULT '[]'
 );
 
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS audio_public_id TEXT DEFAULT '';
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ready';
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS error_message TEXT DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_notes_org_created
     ON notes (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notes_org_status
+    ON notes (org_id, status);
 
 -- 2. Commitments & Decisions Table
 CREATE TABLE IF NOT EXISTS commitments (

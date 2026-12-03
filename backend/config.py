@@ -44,6 +44,34 @@ DEV_BYPASS_AUTH = os.getenv("DEV_BYPASS_AUTH", "false").strip().lower() in ("1",
 DEFAULT_ORG_ID = os.getenv("DEV_DEFAULT_ORG_ID", "org_dev_default")
 DEFAULT_USER_ID = os.getenv("DEV_DEFAULT_USER_ID", "user_dev_default")
 
+# Cloudinary Cloud Audio Storage
+CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip()
+CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY", "").strip()
+CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET", "").strip()
+
+# Upstash Redis & ARQ Background Worker configuration
+UPSTASH_REDIS_URL = os.getenv("UPSTASH_REDIS_URL", "").strip()
+SYNC_PROCESSING = os.getenv("SYNC_PROCESSING", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_upstash_redis_url(url: str = None) -> str:
+    """
+    Normalizes UPSTASH_REDIS_URL into a clean redis:// or rediss:// URL.
+    Supports pasted CLI strings like `redis-cli --tls -u redis://default:...@host:6379`.
+    """
+    raw = (url if url is not None else os.getenv("UPSTASH_REDIS_URL", UPSTASH_REDIS_URL)).strip()
+    if not raw:
+        return ""
+    uses_tls = "--tls" in raw
+    if " -u " in raw:
+        raw = raw.split(" -u ", 1)[1].strip()
+    elif raw.startswith("redis-cli"):
+        parts = raw.split()
+        raw = parts[-1] if parts else ""
+    if uses_tls and raw.startswith("redis://"):
+        raw = "rediss://" + raw[len("redis://"):]
+    return raw
+
 # Determine writable audio directory safely
 candidate_data_dir = BASE_DIR / "data"
 DATA_DIR = candidate_data_dir

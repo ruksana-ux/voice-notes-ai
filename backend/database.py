@@ -110,6 +110,9 @@ async def save_note_async(
     utterances: Optional[List[Any]] = None,
     org_id: str = DEFAULT_ORG_ID,
     user_id: str = DEFAULT_USER_ID,
+    audio_public_id: str = "",
+    status: str = "ready",
+    error_message: str = "",
 ) -> None:
     if action_items is None:
         action_items = []
@@ -127,8 +130,8 @@ async def save_note_async(
             await session.execute(
                 text("""
                     INSERT INTO notes
-                    (id, org_id, user_id, title, transcript, created_at, summary, action_items, audio_path, utterances_json)
-                    VALUES (:id, :org_id, :user_id, :title, :transcript, :created_at, :summary, :action_items, :audio_path, :utterances_json)
+                    (id, org_id, user_id, title, transcript, created_at, summary, action_items, audio_path, audio_public_id, status, error_message, utterances_json)
+                    VALUES (:id, :org_id, :user_id, :title, :transcript, :created_at, :summary, :action_items, :audio_path, :audio_public_id, :status, :error_message, :utterances_json)
                     ON CONFLICT (id) DO UPDATE SET
                         org_id = EXCLUDED.org_id,
                         user_id = EXCLUDED.user_id,
@@ -138,6 +141,9 @@ async def save_note_async(
                         summary = EXCLUDED.summary,
                         action_items = EXCLUDED.action_items,
                         audio_path = EXCLUDED.audio_path,
+                        audio_public_id = EXCLUDED.audio_public_id,
+                        status = EXCLUDED.status,
+                        error_message = EXCLUDED.error_message,
                         utterances_json = EXCLUDED.utterances_json
                 """),
                 {
@@ -150,6 +156,9 @@ async def save_note_async(
                     "summary": str(summary or ""),
                     "action_items": action_items_str,
                     "audio_path": str(audio_path or ""),
+                    "audio_public_id": str(audio_public_id or ""),
+                    "status": str(status or "ready"),
+                    "error_message": str(error_message or ""),
                     "utterances_json": utterances_str,
                 },
             )
@@ -176,6 +185,9 @@ def save_note(
     utterances: Optional[List[Any]] = None,
     org_id: str = DEFAULT_ORG_ID,
     user_id: str = DEFAULT_USER_ID,
+    audio_public_id: str = "",
+    status: str = "ready",
+    error_message: str = "",
 ) -> None:
     _run_sync(
         save_note_async(
@@ -189,8 +201,137 @@ def save_note(
             utterances=utterances,
             org_id=org_id,
             user_id=user_id,
+            audio_public_id=audio_public_id,
+            status=status,
+            error_message=error_message,
         )
     )
+
+
+async def create_pending_note_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+    title: str = "Untitled Recording",
+    status: str = "uploading",
+    audio_public_id: str = "",
+    audio_path: str = "",
+    created_at: Optional[str] = None,
+) -> None:
+    ts = created_at or datetime.now(timezone.utc).isoformat()
+    await save_note_async(
+        note_id=note_id,
+        title=title,
+        transcript="",
+        created_at=ts,
+        summary="",
+        action_items=[],
+        audio_path=audio_path,
+        utterances=[],
+        org_id=org_id,
+        user_id=user_id,
+        audio_public_id=audio_public_id,
+        status=status,
+        error_message="",
+    )
+
+
+def create_pending_note(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+    user_id: str = DEFAULT_USER_ID,
+    title: str = "Untitled Recording",
+    status: str = "uploading",
+    audio_public_id: str = "",
+    audio_path: str = "",
+    created_at: Optional[str] = None,
+) -> None:
+    _run_sync(
+        create_pending_note_async(
+            note_id=note_id,
+            org_id=org_id,
+            user_id=user_id,
+            title=title,
+            status=status,
+            audio_public_id=audio_public_id,
+            audio_path=audio_path,
+            created_at=created_at,
+        )
+    )
+
+
+async def update_note_status_async(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+    status: str = "processing",
+    error_message: str = "",
+    title: Optional[str] = None,
+    audio_public_id: Optional[str] = None,
+    audio_path: Optional[str] = None,
+) -> bool:
+    fields = ["status = :status", "error_message = :error_message"]
+    params: Dict[str, Any] = {
+        "id": str(note_id),
+        "org_id": str(org_id),
+        "status": str(status),
+        "error_message": str(error_message or ""),
+    }
+    if title is not None:
+        fields.append("title = :title")
+        params["title"] = str(title)
+    if audio_public_id is not None:
+        fields.append("audio_public_id = :audio_public_id")
+        params["audio_public_id"] = str(audio_public_id)
+    if audio_path is not None:
+        fields.append("audio_path = :audio_path")
+        params["audio_path"] = str(audio_path)
+
+    query = f"UPDATE notes SET {', '.join(fields)} WHERE id = :id AND org_id = :org_id"
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(text(query), params)
+            return (res.rowcount or 0) > 0
+
+
+def update_note_status(
+    note_id: str,
+    org_id: str = DEFAULT_ORG_ID,
+    status: str = "processing",
+    error_message: str = "",
+    title: Optional[str] = None,
+    audio_public_id: Optional[str] = None,
+    audio_path: Optional[str] = None,
+) -> bool:
+    return _run_sync(
+        update_note_status_async(
+            note_id=note_id,
+            org_id=org_id,
+            status=status,
+            error_message=error_message,
+            title=title,
+            audio_public_id=audio_public_id,
+            audio_path=audio_path,
+        )
+    )
+
+
+async def get_note_status_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> Optional[Dict[str, Any]]:
+    session_factory = _get_session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await _set_rls_org(session, org_id)
+            res = await session.execute(
+                text("SELECT id, org_id, title, status, error_message, audio_public_id, audio_path, created_at FROM notes WHERE id = :id AND org_id = :org_id"),
+                {"id": str(note_id), "org_id": str(org_id)},
+            )
+            row = res.mappings().first()
+            return dict(row) if row else None
+
+
+def get_note_status(note_id: str, org_id: str = DEFAULT_ORG_ID) -> Optional[Dict[str, Any]]:
+    return _run_sync(get_note_status_async(note_id, org_id=org_id))
 
 
 async def sync_note_commitments_async(
@@ -405,6 +546,18 @@ def _hydrate_note_row(d: Dict[str, Any]) -> Dict[str, Any]:
         d["utterances"] = json.loads(d.get("utterances_json") or "[]")
     except Exception:
         d["utterances"] = []
+    if not d.get("status"):
+        d["status"] = "ready"
+    if not d.get("audio_url"):
+        try:
+            try:
+                from .storage_cloudinary import get_audio_playback_url
+            except (ImportError, ValueError):
+                from backend.storage_cloudinary import get_audio_playback_url
+            pid = d.get("audio_public_id") or d.get("audio_path") or ""
+            d["audio_url"] = get_audio_playback_url(pid, org_id=d.get("org_id")) if pid else ""
+        except Exception:
+            d["audio_url"] = d.get("audio_path") or ""
     return d
 
 
@@ -450,14 +603,14 @@ def get_note_by_id(note_id: str, org_id: str = DEFAULT_ORG_ID) -> Optional[Dict[
 async def delete_note_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
     """
     Deletes the note record, associated commitments, intelligence alerts,
-    and physical audio file for the given org_id (Zero-Orphan Storage).
+    Cloudinary cloud audio object, and physical fallback audio file for org_id (Zero-Orphan Storage).
     """
     session_factory = _get_session_factory()
     async with session_factory() as session:
         async with session.begin():
             await _set_rls_org(session, org_id)
             row_res = await session.execute(
-                text("SELECT audio_path FROM notes WHERE id = :id AND org_id = :org_id"),
+                text("SELECT audio_path, audio_public_id FROM notes WHERE id = :id AND org_id = :org_id"),
                 {"id": str(note_id), "org_id": str(org_id)},
             )
             row = row_res.mappings().first()
@@ -465,6 +618,7 @@ async def delete_note_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
                 return False
 
             audio_path = row.get("audio_path") or ""
+            audio_public_id = row.get("audio_public_id") or ""
 
             await session.execute(
                 text("DELETE FROM commitments WHERE note_id = :note_id AND org_id = :org_id"),
@@ -483,11 +637,21 @@ async def delete_note_async(note_id: str, org_id: str = DEFAULT_ORG_ID) -> bool:
             )
             deleted = (del_res.rowcount or 0) > 0
 
-    if deleted and audio_path and os.path.exists(audio_path):
-        try:
-            os.remove(audio_path)
-        except Exception:
-            pass
+    if deleted:
+        if audio_public_id:
+            try:
+                try:
+                    from .storage_cloudinary import delete_audio_object
+                except (ImportError, ValueError):
+                    from backend.storage_cloudinary import delete_audio_object
+                delete_audio_object(audio_public_id)
+            except Exception:
+                pass
+        if audio_path and os.path.exists(audio_path):
+            try:
+                os.remove(audio_path)
+            except Exception:
+                pass
 
     return deleted
 

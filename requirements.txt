@@ -13,6 +13,11 @@ sqlalchemy[asyncio]>=2.0.0
 greenlet>=3.0.0
 pgvector>=0.3.0
 
+# Cloud Audio Storage & Async Worker Queue (Cloudinary + Upstash Redis + ARQ)
+cloudinary>=1.40.0
+arq>=0.26.0
+redis>=5.0.0
+
 # Authentication (Clerk B2B JWT / JWKS)
 PyJWT>=2.8.0
 cryptography>=42.0.0

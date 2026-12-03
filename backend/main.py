@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import os
 from contextlib import asynccontextmanager
@@ -5,12 +6,17 @@ from typing import List, Optional, Any, Tuple
 from uuid import uuid4
 from datetime import datetime, timezone
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .auth import get_current_tenant
 from .database import (
     init_db_async,
     save_note_async,
+    create_pending_note_async,
+    update_note_status_async,
+    get_note_status_async,
+    get_note_by_id_async,
     get_all_notes_async,
     delete_note_async,
     get_commitments_async,
@@ -31,7 +37,15 @@ from .ai_service import (
     ask_cross_meeting_memory_async,
     detect_cross_meeting_intelligence,
 )
-from .config import MAX_AUDIO_SIZE
+from .config import MAX_AUDIO_SIZE, SYNC_PROCESSING
+from .storage_cloudinary import (
+    build_audio_public_id,
+    delete_audio_object,
+    generate_signed_upload_params,
+    get_audio_playback_url,
+    upload_audio_bytes,
+)
+from .worker import enqueue_meeting_processing, process_meeting_audio
 
 
 @asynccontextmanager
@@ -64,7 +78,9 @@ def home():
             "Cross-Meeting Memory RAG Q&A",
             "Decisions & Commitments Tracking",
             "Cross-Meeting Contradiction & Blocker Intelligence",
-            "Zero-Orphan Audio Storage",
+            "Cloudinary Signed Direct-to-Cloud Audio Uploads",
+            "Upstash Redis + ARQ Async Processing Workers",
+            "Zero-Orphan Cloud Audio Storage",
         ],
     }
 
@@ -198,23 +214,23 @@ async def create_note(
             detail="Title and transcript cannot be empty.",
         )
 
-    from .config import AUDIO_DIR
-
     note_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     audio_path = ""
+    audio_public_id = ""
 
-    # Persist audio to disk ONLY upon user confirmation (Save)
+    # Backward-compatible server-side upload: Cloudinary first, local disk fallback.
     if note.audio_base64:
         try:
             raw_bytes = base64.b64decode(note.audio_base64)
             ext = (note.audio_ext or "wav").lstrip(".")
-            dest = AUDIO_DIR / f"{note_id}.{ext}"
-            with open(dest, "wb") as f:
-                f.write(raw_bytes)
-            audio_path = str(dest)
+            audio_public_id, playback = await asyncio.to_thread(
+                upload_audio_bytes, raw_bytes, org_id, note_id, ext
+            )
+            if playback and not playback.startswith("http"):
+                audio_path = playback
         except Exception:
-            pass
+            audio_path = ""
 
     items_to_save = note.commitments or note.action_items or []
     fulfilled_ids = list(note.fulfilled_commitment_ids or [])
@@ -247,6 +263,8 @@ async def create_note(
             utterances=note.utterances or [],
             org_id=org_id,
             user_id=user_id,
+            audio_public_id=audio_public_id,
+            status="ready",
         )
 
         await add_note_to_vector_db_async(
@@ -283,12 +301,20 @@ async def create_note(
             "org_id": org_id,
             "user_id": user_id,
             "audio_path": audio_path,
+            "audio_public_id": audio_public_id,
+            "audio_url": get_audio_playback_url(audio_public_id or audio_path, org_id=org_id),
+            "status": "ready",
             "commitments_count": len(items_to_save),
             "fulfilled_commitments": fulfilled_ids,
             "alerts_count": len(detected_alerts),
         }
 
     except Exception as e:
+        if audio_public_id:
+            try:
+                await asyncio.to_thread(delete_audio_object, audio_public_id)
+            except Exception:
+                pass
         if audio_path and os.path.exists(audio_path):
             try:
                 os.remove(audio_path)
@@ -306,6 +332,184 @@ async def create_note(
 async def list_notes(tenant: Tuple[str, str] = Depends(get_current_tenant)):
     org_id, _user_id = tenant
     return await get_all_notes_async(org_id=org_id)
+
+
+# 4b. Signed direct-to-cloud audio upload (Cloudinary)
+class SignedUploadRequest(BaseModel):
+    title: Optional[str] = "Untitled Recording"
+
+
+@app.post("/audio/signed-upload")
+@app.post("/api/audio/signed-upload")
+async def signed_audio_upload(
+    req: Optional[SignedUploadRequest] = None,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    """
+    Creates a pending note and returns Cloudinary signed upload parameters so the
+    client can upload audio directly to Cloudinary without routing it through FastAPI.
+    """
+    org_id, user_id = tenant
+    note_id = str(uuid4())
+    title = (req.title if req and req.title else "Untitled Recording").strip() or "Untitled Recording"
+
+    await create_pending_note_async(
+        note_id=note_id,
+        org_id=org_id,
+        user_id=user_id,
+        title=title,
+        status="uploading",
+        audio_public_id="",
+        audio_path="",
+    )
+
+    params = generate_signed_upload_params(org_id, note_id)
+    return {
+        **params,
+        "note_id": note_id,
+        "org_id": org_id,
+        "status": "uploading",
+        "audio_public_id": params.get("effective_public_id") or build_audio_public_id(org_id, note_id),
+    }
+
+
+# 4c. Non-blocking ARQ processing enqueue (202 Accepted)
+class ProcessAudioRequest(BaseModel):
+    note_id: str
+    audio_public_id: Optional[str] = None
+    audio_url: Optional[str] = None
+    title: Optional[str] = None
+
+
+@app.post("/audio/process")
+@app.post("/api/audio/process")
+async def process_audio(
+    req: ProcessAudioRequest,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    """Enqueues the heavy transcription/AI/vector pipeline and returns immediately."""
+    org_id, user_id = tenant
+    note_id = str(req.note_id)
+
+    note = await get_note_status_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found.")
+
+    title = (req.title or note.get("title") or "Untitled Recording").strip() or "Untitled Recording"
+    public_id = (req.audio_public_id or note.get("audio_public_id") or note_id).strip()
+    if not public_id.startswith("vocalis/"):
+        public_id = build_audio_public_id(org_id, public_id)
+    audio_url = (req.audio_url or "").strip() or get_audio_playback_url(public_id, org_id=org_id)
+
+    await update_note_status_async(
+        note_id,
+        org_id=org_id,
+        status="processing",
+        error_message="",
+        title=title,
+        audio_public_id=public_id,
+        audio_path="",
+    )
+
+    if SYNC_PROCESSING:
+        try:
+            result = await process_meeting_audio(
+                {}, note_id, org_id, user_id, public_id, audio_url
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": result.get("status", "ready"),
+                    "org_id": org_id,
+                    "mode": "sync",
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": "failed",
+                    "org_id": org_id,
+                    "error": str(exc)[:500],
+                    "mode": "sync",
+                },
+            )
+
+    try:
+        await enqueue_meeting_processing(note_id, org_id, user_id, public_id, audio_url)
+    except Exception as exc:
+        # If Redis is temporarily unavailable, process inline rather than losing the note.
+        try:
+            result = await process_meeting_audio(
+                {}, note_id, org_id, user_id, public_id, audio_url
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": result.get("status", "ready"),
+                    "org_id": org_id,
+                    "mode": "inline_fallback",
+                },
+            )
+        except Exception:
+            await update_note_status_async(
+                note_id,
+                org_id=org_id,
+                status="failed",
+                error_message=f"Queue unavailable: {exc}",
+                audio_public_id=public_id,
+            )
+            raise HTTPException(status_code=503, detail="Audio processing queue is unavailable.")
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "note_id": note_id,
+            "status": "processing",
+            "org_id": org_id,
+            "mode": "async",
+        },
+    )
+
+
+@app.get("/notes/{note_id}/status")
+@app.get("/api/notes/{note_id}/status")
+async def note_processing_status(
+    note_id: str,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    org_id, _user_id = tenant
+    row = await get_note_status_async(note_id, org_id=org_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Note not found.")
+    return {
+        "note_id": row.get("id"),
+        "org_id": row.get("org_id"),
+        "title": row.get("title"),
+        "status": row.get("status") or "ready",
+        "error_message": row.get("error_message") or "",
+        "audio_public_id": row.get("audio_public_id") or "",
+        "audio_url": get_audio_playback_url(
+            row.get("audio_public_id") or row.get("audio_path"), org_id=org_id
+        ),
+        "created_at": row.get("created_at"),
+    }
+
+
+@app.get("/notes/{note_id}")
+@app.get("/api/notes/{note_id}")
+async def get_voice_note(
+    note_id: str,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    org_id, _user_id = tenant
+    note = await get_note_by_id_async(note_id, org_id=org_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found.")
+    return note
 
 
 # 5. AI semantic search (strictly scoped to org_id)

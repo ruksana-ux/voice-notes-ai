@@ -49,6 +49,12 @@ try:
             "DEV_BYPASS_AUTH",
             "DEV_DEFAULT_ORG_ID",
             "DEV_DEFAULT_USER_ID",
+            "BACKEND_API_URL",
+            "CLOUDINARY_CLOUD_NAME",
+            "CLOUDINARY_API_KEY",
+            "CLOUDINARY_API_SECRET",
+            "UPSTASH_REDIS_URL",
+            "SYNC_PROCESSING",
         ):
             if _secret_key in st.secrets:
                 os.environ[_secret_key] = str(st.secrets[_secret_key]).strip().strip("'\"")
@@ -125,6 +131,27 @@ except (ImportError, ModuleNotFoundError):
         def delete_note_from_vector_db(*args, **kwargs): pass
 
 try:
+    from backend.storage_cloudinary import (
+        upload_audio_bytes, delete_audio_object, get_audio_playback_url,
+        build_audio_public_id,
+    )
+except (ImportError, ModuleNotFoundError):
+    try:
+        from storage_cloudinary import (
+            upload_audio_bytes, delete_audio_object, get_audio_playback_url,
+            build_audio_public_id,
+        )
+    except Exception:
+        def upload_audio_bytes(*args, **kwargs):
+            raise RuntimeError("Cloudinary storage is unavailable.")
+        def delete_audio_object(*args, **kwargs):
+            return False
+        def get_audio_playback_url(*args, **kwargs):
+            return ""
+        def build_audio_public_id(org_id, note_id):
+            return f"vocalis/{org_id}/{note_id}"
+
+try:
     from backend.ai_service import (
         analyze_transcript, ask_cross_meeting_memory, detect_cross_meeting_intelligence
     )
@@ -188,6 +215,122 @@ try:
 except Exception:
     CURRENT_ORG_ID = os.getenv("DEV_DEFAULT_ORG_ID", "org_dev_default")
     CURRENT_USER_ID = os.getenv("DEV_DEFAULT_USER_ID", "user_dev_default")
+
+
+def _audio_extension(mime_type: str) -> str:
+    mime_type = (mime_type or "").lower()
+    if "mp3" in mime_type or "mpeg" in mime_type:
+        return "mp3"
+    if "ogg" in mime_type:
+        return "ogg"
+    if "webm" in mime_type:
+        return "webm"
+    if "m4a" in mime_type or "mp4" in mime_type:
+        return "m4a"
+    return "wav"
+
+
+def _cloudinary_direct_upload(audio_bytes: bytes, mime_type: str, params: dict) -> dict:
+    """Uploads audio bytes directly to Cloudinary using the signed parameters."""
+    ext = _audio_extension(mime_type)
+    data = {
+        "api_key": params["api_key"],
+        "timestamp": params["timestamp"],
+        "signature": params["signature"],
+        "folder": params["folder"],
+        "public_id": params["public_id"],
+    }
+    files = {"file": (f"audio.{ext}", audio_bytes, mime_type or "audio/wav")}
+    response = requests.post(params["upload_url"], data=data, files=files, timeout=300)
+    response.raise_for_status()
+    return response.json()
+
+
+def _poll_note_until_ready(note_id: str, timeout_seconds: int = 900) -> dict:
+    """Polls the backend status endpoint while the ARQ worker processes the note."""
+    started = time.time()
+    progress = st.progress(5, text="Queued for transcription…")
+    while time.time() - started < timeout_seconds:
+        try:
+            response = api_request("GET", f"/api/notes/{note_id}/status", timeout=20)
+            if response.status_code == 200:
+                payload = response.json()
+                status = str(payload.get("status") or "").lower()
+                if status == "ready":
+                    progress.progress(100, text="Processing complete")
+                    return payload
+                if status == "failed":
+                    progress.empty()
+                    raise RuntimeError(payload.get("error_message") or "Audio processing failed.")
+                elapsed = time.time() - started
+                pct = min(90, 10 + int(elapsed / max(timeout_seconds, 1) * 80))
+                progress.progress(pct, text=f"Status: {status or 'processing'}…")
+        except requests.RequestException:
+            pass
+        time.sleep(2)
+    progress.empty()
+    raise TimeoutError("Timed out waiting for audio processing to complete.")
+
+
+class AsyncPipelineError(RuntimeError):
+    """Carries the pending note_id so the caller can reuse it in a direct fallback."""
+
+    def __init__(self, message: str, note_id: str = ""):
+        super().__init__(message)
+        self.note_id = note_id
+
+
+def _save_note_via_async_pipeline(title: str, audio_bytes: bytes, mime_type: str) -> dict:
+    """
+    Signed Cloudinary upload -> POST /api/audio/process (202) -> non-blocking status polling.
+    Raises AsyncPipelineError if the backend API is unavailable so the caller can fall back.
+    """
+    note_id = ""
+    try:
+        signed = api_request(
+            "POST", "/api/audio/signed-upload", json={"title": title}, timeout=30
+        )
+        signed.raise_for_status()
+        params = signed.json()
+        if params.get("local_fallback") or not params.get("upload_url"):
+            raise RuntimeError("Cloudinary signed uploads are not configured on the backend.")
+
+        note_id = params["note_id"]
+        uploaded = _cloudinary_direct_upload(audio_bytes, mime_type, params)
+        public_id = uploaded.get("public_id") or params.get("audio_public_id")
+        audio_url = uploaded.get("secure_url") or get_audio_playback_url(
+            public_id, org_id=CURRENT_ORG_ID
+        )
+
+        queued = api_request(
+            "POST",
+            "/api/audio/process",
+            json={
+                "note_id": note_id,
+                "audio_public_id": public_id,
+                "audio_url": audio_url,
+                "title": title,
+            },
+            timeout=30,
+        )
+        queued.raise_for_status()
+        queued_payload = queued.json()
+        if str(queued_payload.get("status", "")).lower() in ("ready", "failed"):
+            if str(queued_payload.get("status")).lower() == "failed":
+                raise RuntimeError(queued_payload.get("error") or "Audio processing failed.")
+            return {"note_id": note_id, "audio_public_id": public_id, "audio_url": audio_url}
+
+        _poll_note_until_ready(note_id)
+        return {"note_id": note_id, "audio_public_id": public_id, "audio_url": audio_url}
+    except Exception as exc:
+        raise AsyncPipelineError(str(exc), note_id=note_id) from exc
+
+
+def _audio_source(note_obj: dict) -> str:
+    """Prefers Cloudinary HTTPS playback, then legacy local audio_path."""
+    if not note_obj:
+        return ""
+    return note_obj.get("audio_url") or note_obj.get("audio_path") or ""
 
 
 def format_time(seconds) -> str:
@@ -734,43 +877,31 @@ with tab_record:
                         st.session_state["action_items"] = a_data.get("action_items", [])
                         st.rerun()
 
-        # Save Note with Zero-Orphan Audio Policy
+        # Save Note: signed Cloudinary upload -> 202 enqueue -> background status polling
         if st.button("💾 Save Note & Audio", type="primary", use_container_width=True):
             final_text = edited_text.strip() if 'edited_text' in locals() and edited_text.strip() else st.session_state["transcript"].strip()
             if not note_title.strip() or not final_text:
                 st.warning("Please provide a note title and transcription content before saving.")
             else:
-                with st.spinner("Saving note, persisting audio, and indexing embeddings..."):
-                    try:
+                audio_bytes = st.session_state.get("curr_audio_bytes")
+                mime_t = st.session_state.get("curr_audio_mime", "audio/wav")
+                try:
+                    if audio_bytes:
+                        with st.spinner("Uploading directly to Cloudinary and queueing the ARQ worker..."):
+                            _save_note_via_async_pipeline(
+                                note_title.strip(), audio_bytes, mime_t
+                            )
+                        st.toast(
+                            f"'{note_title}' uploaded; transcription is processing in the background.",
+                            icon="☁️",
+                        )
+                    else:
+                        # Text-only note: persist inline (no heavy audio pipeline needed).
                         note_id = str(uuid4())
                         created_at = datetime.now(timezone.utc).isoformat()
-                        audio_path = ""
-
-                        # Persist audio to data/audio/<uuid>.<ext> ONLY upon Save
-                        if st.session_state["curr_audio_bytes"]:
-                            mime_t = st.session_state.get("curr_audio_mime", "audio/wav")
-                            ext = "wav"
-                            if "mp3" in mime_t:
-                                ext = "mp3"
-                            elif "ogg" in mime_t:
-                                ext = "ogg"
-                            elif "webm" in mime_t:
-                                ext = "webm"
-                            elif "m4a" in mime_t:
-                                ext = "m4a"
-                            
-                            dest_file = AUDIO_DIR / f"{note_id}.{ext}"
-                            with open(dest_file, "wb") as f:
-                                f.write(st.session_state["curr_audio_bytes"])
-                            audio_path = str(dest_file)
-
-                        # Auto-fulfill prior commitments confirmed in this meeting
+                        items_to_save = st.session_state.get("commitments") or st.session_state["action_items"]
                         for cid in st.session_state.get("fulfilled_commitment_ids", []):
                             update_commitment_status(cid, "fulfilled", org_id=CURRENT_ORG_ID)
-
-                        items_to_save = st.session_state.get("commitments") or st.session_state["action_items"]
-
-                        # Save to Supabase PostgreSQL
                         save_note(
                             note_id,
                             note_title.strip(),
@@ -778,13 +909,12 @@ with tab_record:
                             created_at,
                             summary=st.session_state["summary"],
                             action_items=items_to_save,
-                            audio_path=audio_path,
+                            audio_path="",
                             utterances=st.session_state["utterances"],
                             org_id=CURRENT_ORG_ID,
                             user_id=CURRENT_USER_ID,
+                            status="ready",
                         )
-
-                        # Index in Supabase pgvector (both full note and utterance chunks for Cross-Meeting RAG)
                         add_note_to_vector_db(
                             note_id,
                             note_title.strip(),
@@ -795,31 +925,62 @@ with tab_record:
                             org_id=CURRENT_ORG_ID,
                             user_id=CURRENT_USER_ID,
                         )
+                        st.toast(f"Saved '{note_title}'!", icon="✅")
 
-                        # Cross-Meeting Intelligence: detect contradictions, reversals & recurring blockers
-                        try:
-                            historical_commitments = [
-                                c for c in get_commitments(org_id=CURRENT_ORG_ID) if c.get("note_id") != note_id
-                            ]
-                            detected_alerts = detect_cross_meeting_intelligence(
-                                new_note_id=note_id,
-                                new_note_title=note_title.strip(),
-                                new_transcript=final_text,
-                                new_utterances=st.session_state["utterances"],
-                                new_commitments=items_to_save,
-                                historical_commitments=historical_commitments
-                            )
-                            if detected_alerts:
-                                save_intelligence_alerts(
-                                    detected_alerts,
-                                    org_id=CURRENT_ORG_ID,
-                                    user_id=CURRENT_USER_ID,
+                    st.session_state["curr_audio_bytes"] = None
+                    st.session_state["transcript"] = ""
+                    st.session_state["summary"] = ""
+                    st.session_state["action_items"] = []
+                    st.session_state["commitments"] = []
+                    st.session_state["fulfilled_commitment_ids"] = []
+                    st.session_state["utterances"] = []
+                    st.session_state["preview_seek_time"] = 0
+                    st.session_state["recorder_key"] += 1
+                    time.sleep(0.5)
+                    st.rerun()
+                except AsyncPipelineError as api_err:
+                    # Backend unavailable: reuse the pending note id and persist directly
+                    # through Cloudinary server-side upload + Supabase + pgvector.
+                    try:
+                        with st.spinner("API unavailable — using direct Cloudinary/Supabase fallback..."):
+                            note_id = api_err.note_id or str(uuid4())
+                            created_at = datetime.now(timezone.utc).isoformat()
+                            audio_path = ""
+                            audio_public_id = ""
+                            if audio_bytes:
+                                audio_public_id, playback = upload_audio_bytes(
+                                    audio_bytes, CURRENT_ORG_ID, note_id, _audio_extension(mime_t)
                                 )
-                                st.toast(f"🚨 {len(detected_alerts)} Cross-Meeting Intelligence Alert(s) Detected!", icon="⚠️")
-                        except Exception:
-                            pass
-
-                        st.toast(f"Saved '{note_title}' with audio verification!", icon="✅")
+                                if playback and not playback.startswith("http"):
+                                    audio_path = playback
+                            items_to_save = st.session_state.get("commitments") or st.session_state["action_items"]
+                            for cid in st.session_state.get("fulfilled_commitment_ids", []):
+                                update_commitment_status(cid, "fulfilled", org_id=CURRENT_ORG_ID)
+                            save_note(
+                                note_id,
+                                note_title.strip(),
+                                final_text,
+                                created_at,
+                                summary=st.session_state["summary"],
+                                action_items=items_to_save,
+                                audio_path=audio_path,
+                                utterances=st.session_state["utterances"],
+                                org_id=CURRENT_ORG_ID,
+                                user_id=CURRENT_USER_ID,
+                                audio_public_id=audio_public_id,
+                                status="ready",
+                            )
+                            add_note_to_vector_db(
+                                note_id,
+                                note_title.strip(),
+                                final_text,
+                                created_at,
+                                summary=st.session_state["summary"],
+                                utterances=st.session_state["utterances"],
+                                org_id=CURRENT_ORG_ID,
+                                user_id=CURRENT_USER_ID,
+                            )
+                        st.toast(f"Saved '{note_title}' using the direct storage fallback.", icon="✅")
                         st.session_state["curr_audio_bytes"] = None
                         st.session_state["transcript"] = ""
                         st.session_state["summary"] = ""
@@ -833,6 +994,8 @@ with tab_record:
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed to save note: {e}")
+                except Exception as e:
+                    st.error(f"Failed to save note: {e}")
 
 # ==========================================================
 # TAB 2: COMMITMENTS & DECISIONS TRACKER
@@ -863,7 +1026,7 @@ with tab_commitments:
         st.metric("Decisions", decisions_c)
 
     # Active Audio Player for verification
-    if st.session_state.get("active_comm_audio") and os.path.exists(st.session_state["active_comm_audio"]):
+    if st.session_state.get("active_comm_audio"):
         st.markdown(f"##### 🔊 Listening to Commitment Source: `{st.session_state.get('active_comm_label', '')}`")
         col_c_aud, col_c_close = st.columns([5, 1])
         with col_c_aud:
@@ -916,9 +1079,9 @@ with tab_commitments:
             note_title = item.get("note_title", "Meeting")
             note_id = item.get("note_id", "")
 
-            # Fetch physical audio file if available
+            # Fetch Cloudinary playback URL (or legacy local file) if available
             note_obj = get_note_by_id(note_id)
-            audio_file = note_obj.get("audio_path", "") if note_obj else ""
+            audio_file = _audio_source(note_obj) if note_obj else ""
 
             col_chk, col_content, col_audio = st.columns([0.5, 4, 1.8])
 
@@ -951,7 +1114,7 @@ with tab_commitments:
 
             with col_audio:
                 btn_txt = f"▶ {format_time(start_t)} • {speaker}"
-                if audio_file and os.path.exists(audio_file):
+                if audio_file:
                     if st.button(btn_txt, key=f"btn_play_comm_{c_id}", use_container_width=True):
                         st.session_state["active_comm_audio"] = audio_file
                         st.session_state["active_comm_start"] = int(start_t)
@@ -988,7 +1151,7 @@ with tab_intelligence:
         st.metric("Recurring Blockers", blockers_count)
 
     # Active audio player for alert provenance verification
-    if st.session_state.get("active_intel_audio") and os.path.exists(st.session_state["active_intel_audio"]):
+    if st.session_state.get("active_intel_audio"):
         st.markdown(f"##### 🔊 Audio Verification: `{st.session_state.get('active_intel_label', '')}`")
         col_ia_aud, col_ia_close = st.columns([5, 1])
         with col_ia_aud:
@@ -1050,8 +1213,8 @@ with tab_intelligence:
             old_note = get_note_by_id(old_note_id) if old_note_id else None
             new_note = get_note_by_id(new_note_id) if new_note_id else None
 
-            old_audio_path = old_note.get("audio_path", "") if old_note else ""
-            new_audio_path = new_note.get("audio_path", "") if new_note else ""
+            old_audio_path = _audio_source(old_note) if old_note else ""
+            new_audio_path = _audio_source(new_note) if new_note else ""
 
             type_badge = "🔄 Decision Reversal" if a_type == "decision_reversal" else ("⚠️ Contradiction" if a_type == "contradiction" else "🚧 Recurring Blocker")
             badge_class = "badge-contradiction" if "contradiction" in a_type or "reversal" in a_type else "badge-blocker"
@@ -1082,7 +1245,7 @@ with tab_intelligence:
                     st.markdown(f"**Original Statement:** *{old_title}*")
                     prov1_btn_text = f"▶ {format_time(old_time)} • {old_spk} — {old_title}"
                     if st.button(prov1_btn_text, key=f"btn_prov1_{aid}_{a_idx}", use_container_width=True):
-                        if old_audio_path and os.path.exists(old_audio_path):
+                        if old_audio_path:
                             st.session_state["active_intel_audio"] = old_audio_path
                             st.session_state["active_intel_start"] = int(old_time)
                             st.session_state["active_intel_label"] = f"{old_title} @ {format_time(old_time)} ({old_spk})"
@@ -1095,7 +1258,7 @@ with tab_intelligence:
                     st.markdown(f"**Conflicting / Follow-Up Statement:** *{new_title}*")
                     prov2_btn_text = f"▶ {format_time(new_time)} • {new_spk} — {new_title}"
                     if st.button(prov2_btn_text, key=f"btn_prov2_{aid}_{a_idx}", use_container_width=True):
-                        if new_audio_path and os.path.exists(new_audio_path):
+                        if new_audio_path:
                             st.session_state["active_intel_audio"] = new_audio_path
                             st.session_state["active_intel_start"] = int(new_time)
                             st.session_state["active_intel_label"] = f"{new_title} @ {format_time(new_time)} ({new_spk})"
@@ -1166,7 +1329,7 @@ with tab_search:
                     st.error(f"Cross-meeting query failed: {e}")
 
         # Active Audio Player (Jumped to Citation Timestamp)
-        if st.session_state.get("active_rag_audio") and os.path.exists(st.session_state["active_rag_audio"]):
+        if st.session_state.get("active_rag_audio"):
             st.markdown(f"##### 🔊 Listening to Citation: `{st.session_state.get('active_rag_label', '')}`")
             col_aud, col_close = st.columns([5, 1])
             with col_aud:
@@ -1208,12 +1371,12 @@ with tab_search:
                     
                     # Fetch note to get physical audio path
                     note_obj = get_note_by_id(note_id_val)
-                    audio_file = note_obj.get("audio_path", "") if note_obj else ""
+                    audio_file = _audio_source(note_obj) if note_obj else ""
 
                     col_c_btn, col_c_txt = st.columns([1, 2])
                     with col_c_btn:
                         btn_txt = f"▶ {format_time(st_time_val)} • {spk_name} — {m_title}"
-                        if audio_file and os.path.exists(audio_file):
+                        if audio_file:
                             if st.button(btn_txt, key=f"rag_btn_{s_idx}", use_container_width=True):
                                 st.session_state["active_rag_audio"] = audio_file
                                 st.session_state["active_rag_start"] = int(st_time_val)
@@ -1272,8 +1435,8 @@ with tab_search:
                             
                             # Audio player shortcut for matching note
                             matched_note = get_note_by_id(m_note_id)
-                            m_audio = matched_note.get("audio_path") if matched_note else ""
-                            if m_audio and os.path.exists(m_audio):
+                            m_audio = _audio_source(matched_note) if matched_note else ""
+                            if m_audio:
                                 with st.expander(f"🎧 Listen to Full Audio: {m['metadata']['title']}"):
                                     st.audio(m_audio)
                     else:
@@ -1301,22 +1464,33 @@ with tab_library:
             items = note.get("action_items", [])
             utterances = note.get("utterances", [])
             summary = note.get("summary", "")
-            audio_path = note.get("audio_path", "")
+            audio_path = _audio_source(note)
+            note_status = (note.get("status") or "ready").lower()
             
             with st.expander(f"📝 {note['title']}  •  {created_str}  ({words} words • {len(items)} task(s))"):
-                # Audio Playback from audio_path with interactive seek
+                if note_status == "failed":
+                    st.error(f"⚠️ Processing failed: {note.get('error_message') or 'Unknown error.'}")
+                elif note_status in ("uploading", "processing"):
+                    st.info(f"⏳ Audio is still {note_status}. Refresh the list to see the finished transcript.")
+                    if st.button("🔄 Check Processing Status", key=f"check_status_{note['id']}"):
+                        st.rerun()
+
+                # Audio Playback from Cloudinary HTTPS URL (or legacy local file)
                 seek_key = f"saved_seek_{note['id']}"
                 saved_seek = int(st.session_state.get(seek_key, 0))
                 
-                if audio_path and os.path.exists(audio_path):
+                if audio_path:
                     st.markdown("#### 🎧 Verified Audio Recording")
                     if saved_seek > 0:
                         st.caption(f"Playing from: **{format_time(saved_seek)}**")
-                    with open(audio_path, "rb") as af:
-                        audio_data = af.read()
-                    st.audio(audio_data, format="audio/wav", start_time=saved_seek)
-                elif audio_path:
-                    st.caption("ℹ️ Audio file was moved or deleted from disk.")
+                    if audio_path.startswith("http://") or audio_path.startswith("https://"):
+                        st.audio(audio_path, start_time=saved_seek)
+                    elif os.path.exists(audio_path):
+                        with open(audio_path, "rb") as af:
+                            audio_data = af.read()
+                        st.audio(audio_data, format="audio/wav", start_time=saved_seek)
+                    else:
+                        st.caption("ℹ️ Audio file was moved or deleted from storage.")
                 
                 if summary:
                     st.markdown("**📌 Executive Summary:**")
@@ -1334,7 +1508,7 @@ with tab_library:
                         task_st = float(itm.get("start_time", 0.0)) if isinstance(itm, dict) else 0.0
                         
                         with col_seek_btn:
-                            if audio_path and os.path.exists(audio_path):
+                            if audio_path:
                                 if st.button(f"▶ {format_time(task_st)} • {task_spk}", key=f"saved_seek_btn_{note['id']}_{i_idx}"):
                                     st.session_state[seek_key] = int(task_st)
                                     st.rerun()
@@ -1361,7 +1535,7 @@ with tab_library:
                             u_st = float(u.get("start", 0.0))
                             u_spk = u.get("speaker", "Speaker 1")
                             with col_u_btn:
-                                if audio_path and os.path.exists(audio_path):
+                                if audio_path:
                                     if st.button(f"▶ {format_time(u_st)} • {u_spk}", key=f"saved_u_btn_{note['id']}_{u_idx}"):
                                         st.session_state[seek_key] = int(u_st)
                                         st.rerun()

@@ -8,7 +8,8 @@
 [![CI](https://github.com/ruksana-ux/voice-notes-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ruksana-ux/voice-notes-ai/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com)
-[![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io)
+[![Next.js](https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=nextdotjs&logoColor=white)](https://nextjs.org)
+[![Clerk](https://img.shields.io/badge/Clerk-B2B_Organizations-6C47FF?style=for-the-badge)](https://clerk.com)
 [![Deepgram](https://img.shields.io/badge/Deepgram-Nova--3-13EF93?style=for-the-badge&logo=deepgram&logoColor=black)](https://deepgram.com)
 [![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL_+_pgvector-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white)](https://supabase.com)
 [![Cloudinary](https://img.shields.io/badge/Cloudinary-Signed_Audio-3448C5?style=for-the-badge&logo=cloudinary&logoColor=white)](https://cloudinary.com)
@@ -16,7 +17,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=for-the-badge)](LICENSE)
 [![DOI](https://zenodo.org/badge/1465694084.svg)](https://doi.org/10.5281/zenodo.24442640)
 
-[**🌐 Live Demo**](https://voice-notes-ai-yybdqgn5dyzdnjinqlmxhs.streamlit.app/) • [**📖 Architecture**](#-system-architecture) • [**⚡ Features**](#-key-features) • [**🚀 Quickstart**](#-quickstart)
+[**📖 Architecture**](#-system-architecture) • [**⚡ Features**](#-key-features) • [**🚀 Quickstart**](#-quickstart)
 
 </div>
 
@@ -26,16 +27,16 @@
 
 ```text
  ┌────────────────────────────────────────────────────────────────────────────────────┐
- │  🎙️ Speak or Upload Audio ──► 🔐 Signed Cloudinary Upload (direct-to-cloud)        │
+ │  🔐 Clerk B2B sign-in ──► org_id + org:admin / org:member JWT verification          │
  │                                          │                                         │
- │                                          ▼                                         │
+ │  🎙️ Next.js /web (React 19) ──► 🔐 Signed direct-to-Cloudinary upload (≤ 100MB)     │
+ │                                          │                                         │
  │  📥 POST /api/audio/process ──► 202 Accepted ──► Upstash Redis (ARQ queue)          │
  │                                          │                                         │
- │                                          ▼                                         │
  │  ⚡ ARQ Worker: Deepgram Nova-3 ──► 🧠 LLM extraction ──► 🚨 Contradiction engine    │
  │                                          │                                         │
- │                                          ▼                                         │
- │  🗄️ Supabase PostgreSQL + pgvector  ◄──  status: ready / failed                     │
+ │  🔔 Slack / custom webhooks ◄── summary ◄┤                                         │
+ │  🗄️ Supabase PostgreSQL + pgvector ◄─────┘  status: ready / failed                 │
  └────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -63,61 +64,72 @@
 
 ```mermaid
 flowchart TD
-    subgraph Client ["Frontend (Streamlit)"]
-        UI["Glassmorphic Dashboard"]
-        Mic["Mic / File Upload (up to 100MB)"]
-        Poller["Status Poller\nGET /api/notes/{id}/status"]
-        CommUI["Commitments & Decisions Tracker"]
-        IntelUI["Cross-Meeting Intelligence Dashboard"]
-        RAGUI["Conversational RAG Memory"]
+    subgraph Frontend["Frontend — Next.js 16 (web/)"]
+        UI["App Router · React 19 · TypeScript\nTailwind CSS 4"]
+        Rec["Mic / 100MB Upload\nWaveSurfer.js waveform + timestamp seek"]
+        Portal["B2B2C Client Portal\n/share/[token]"]
     end
 
-    subgraph Edge ["FastAPI API (non-blocking)"]
-        Router["REST Router + Clerk JWT tenant resolution"]
-        Signed["POST /api/audio/signed-upload\n→ Cloudinary signature + pending note"]
-        Enqueue["POST /api/audio/process\n→ 202 Accepted"]
-        Status["GET /api/notes/{id}/status\nGET /api/notes/{id}"]
-        RAGEngine["Cross-Meeting Memory Synthesizer"]
-        SyncFallback["SYNC_PROCESSING=true\ninline fallback"]
+    subgraph Auth["Auth & RBAC — Clerk B2B"]
+        Clerk["Clerk Organizations\nJWT + JWKS verification"]
+        RBAC["org_id tenant scoping\norg:admin vs org:member"]
     end
 
-    subgraph Cloud ["Managed Cloud Services"]
-        Cloudinary[("Cloudinary Audio\nvocalis/{org_id}/{note_id}")]
-        Redis[("Upstash Redis\nARQ job queue (TLS)")]
+    subgraph Backend["Backend API — FastAPI (backend/)"]
+        Router["REST Router"]
+        Signed["POST /api/audio/signed-upload"]
+        Process["POST /api/audio/process\nPOST /api/meetings/ingest-url\n→ 202 Accepted"]
+        Status["GET /api/notes/{id}/status"]
+        Shares["Share links\n+ trimmed audio clips"]
+        OrgCfg["GET/PUT /api/org/settings\nadmin only"]
+    end
+
+    subgraph Async["Async Workers — Upstash Redis + ARQ"]
+        Redis[("Upstash Redis\nTLS job queue")]
         Worker["ARQ Worker\nbackend.worker.WorkerSettings"]
-        STT["Deepgram Nova-3\nDiarization + Utterances"]
-        AIEngine["LLM / NLP\nDecisions & Commitments"]
-        IntelEngine["Contradiction & Blocker Engine"]
+        STT["Deepgram Nova-3\nmip_opt_out + diarization"]
+        Intelligence["LLM commitments +\ncontradiction / blocker engine"]
+        Retention["Retention cron\ncleanup_expired_audio"]
+        Webhooks["Slack / custom webhooks\n10s timeout · non-fatal"]
     end
 
-    subgraph Data ["Supabase PostgreSQL + pgvector"]
-        Notes[("notes\nstatus, error_message, audio_public_id")]
+    subgraph Cloudinary["Cloudinary"]
+        Audio[("Signed audio assets\nvocalis/{org_id}/{note_id}\nso_&lt;start&gt;,eo_&lt;end&gt; clips")]
+    end
+
+    subgraph Data["Supabase PostgreSQL + pgvector (RLS)"]
+        Notes[("notes")]
         Commitments[("commitments")]
         Alerts[("intelligence_alerts")]
-        Vectors[("note_embeddings\npgvector utterance chunks")]
+        Vectors[("note_embeddings\npgvector")]
+        Settings[("org_settings")]
+        ShareLinks[("share_links")]
     end
 
-    Mic -->|"1. request signed params"| Signed
-    Signed -->|"2. signature + note_id"| Mic
-    Mic -->|"3. direct HTTPS upload"| Cloudinary
-    Mic -->|"4. note_id + public_id"| Enqueue
-    Enqueue -->|"5. enqueue job"| Redis
-    Enqueue -->|"202 immediately"| Poller
+    Rec -->|"1. request signature"| Signed
+    Signed -->|"2. signed params + pending note"| Rec
+    Rec -->|"3. direct HTTPS upload"| Audio
+    Rec -->|"4. note_id"| Process
+    Process -->|"5. enqueue job"| Redis
+    Process -->|"202 immediately"| Status
     Redis -->|"6. dequeue"| Worker
-    Worker -->|"7. fetch audio URL"| Cloudinary
+    Worker -->|"7. fetch audio / trimmed clip"| Audio
     Worker -->|"8. transcribe"| STT
-    STT -->|"9. timestamped utterances"| AIEngine
-    AIEngine -->|"10. decisions & commitments"| Worker
-    Worker -->|"11. compare history"| IntelEngine
-    IntelEngine -->|"12. alerts"| Alerts
-    Worker -->|"13. save note + embeddings"| Notes & Commitments & Vectors
-    Worker -->|"14. status ready / failed"| Notes
-    Poller -->|"15. poll progress"| Status
-    Status --> Notes
-    SyncFallback -.-> Worker
-    RAGUI -->|"query"| RAGEngine
-    RAGEngine -->|"vector search (org-scoped)"| Vectors
-    Notes --> CommUI & IntelUI
+    STT -->|"9. utterances"| Intelligence
+    Worker -->|"10. persist note, commitments,\nalerts, embeddings"| Notes
+    Worker --> Commitments & Alerts & Vectors
+    Worker -->|"11. status ready / failed"| Notes
+    Worker -->|"12. POST summary"| Webhooks
+    Retention -->|"nightly policy check"| Settings
+    Retention -->|"delete expired audio"| Audio
+    Webhooks -->|"read URLs"| Settings
+    Status -->|"poll"| Notes
+    UI -->|"sign-in"| Clerk
+    Portal -->|"public token"| Shares
+    Clerk --> RBAC --> Router
+    Router --> Signed & Process & Status & Shares & OrgCfg
+    Shares --> ShareLinks
+    OrgCfg --> Settings
 ```
 
 ---
@@ -126,16 +138,45 @@ flowchart TD
 
 | Layer | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Frontend** | Streamlit, Streamlit Mic Recorder | Responsive glassmorphic dashboard, mic recorder, and async status polling |
+| **Frontend** | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4, WaveSurfer.js | B2B command center: mic/100MB upload, waveform playback, timestamp seek, status polling |
+| **Client Portal** | Next.js ` /share/[token] ` route | Tokenized, read-only B2B2C meeting share pages with optional transcript hiding |
 | **Backend API** | FastAPI, Uvicorn, Pydantic v2 | Non-blocking REST endpoints, `202 Accepted` enqueue, tenant-scoped routes |
-| **Auth & Tenancy** | Clerk JWT / JWKS (`PyJWT` + `cryptography`) | Extracts `org_id` / `user_id`; all reads, writes, vectors, and jobs are org-scoped |
-| **Audio Storage** | Cloudinary (signed direct uploads, `resource_type="video"`) | Direct-to-cloud 100MB audio uploads, HTTPS playback, Deepgram URL ingestion, zero-orphan deletion |
+| **Auth & RBAC** | Clerk B2B Organizations + JWT/JWKS (`PyJWT` + `cryptography`) | Verifies `org_id` / `user_id` and enforces `org:admin` vs `org:member` |
+| **Audio Storage** | Cloudinary signed direct uploads (`resource_type="video"`) + transformations | Direct-to-cloud 100MB uploads, HTTPS playback, `so_<start>,eo_<end>` trimmed clips, zero-orphan deletion |
 | **Background Queue** | Upstash Redis + ARQ (TLS `rediss://`) | Durable async job queue with retries, timeouts, and status lifecycle |
-| **Speech-to-Text** | Deepgram Nova-3 API | Diarized, timestamped transcription |
-| **Action Extraction** | Google Gemini / Groq / OpenAI / NLP Rules | Summaries, decisions, commitments, deadlines, fulfillment detection |
-| **Vector Database** | Supabase PostgreSQL + pgvector, Sentence-Transformers | Tenant-scoped utterance and note embeddings (`all-MiniLM-L6-v2`) |
-| **Database** | Supabase PostgreSQL 17 | Notes, commitments, intelligence alerts, embeddings, RLS policies |
-| **Testing / CI** | pytest, GitHub Actions | Offline in-memory fallback + mocked Cloudinary/ARQ; live-service smoke checks |
+| **Speech-to-Text** | Deepgram Nova-3 API with `mip_opt_out` | Diarized, timestamped transcription; zero-data-retention opt-out per org |
+| **Intelligence** | Google Gemini / Groq / OpenAI / NLP rules | Summaries, decisions, commitments, deadlines, fulfillment detection, contradiction alerts |
+| **Outgoing Integrations** | `httpx` webhooks + `POST /api/meetings/ingest-url` | Slack/custom webhook delivery on `ready`; calendar & meeting-bot audio ingestion |
+| **Retention** | ARQ cron `cleanup_expired_audio` | Nightly org retention sweep; skips notes with an active share link |
+| **Vector Database** | Supabase PostgreSQL + pgvector, Sentence-Transformers | Tenant-scoped note/utterance embeddings (`all-MiniLM-L6-v2`) |
+| **Database** | Supabase PostgreSQL 17 + Row-Level Security | Notes, commitments, alerts, embeddings, `org_settings`, `share_links`, RLS policies |
+| **Testing / CI** | pytest, GitHub Actions, `next build` | Offline in-memory fallback + mocked Cloudinary/ARQ; TypeScript/Next.js build verification |
+
+---
+
+## 📁 Project Structure
+
+```text
+voice-notes-ai/
+├── backend/                    # FastAPI API + ARQ worker + shared services
+│   ├── main.py                 # Routes: uploads, notes, share links, org settings, ingest-url
+│   ├── auth.py                 # Clerk JWT/JWKS verification + org RBAC
+│   ├── worker.py               # ARQ pipeline, webhooks, retention cron
+│   ├── database.py             # Supabase/Postgres access, RLS, async helpers
+│   ├── schema.sql              # Idempotent schema + RLS (notes, commitments, alerts, org_settings)
+│   ├── deepgram_service.py     # Deepgram Nova-3 diarization + mip_opt_out
+│   ├── ai_service.py           # LLM extraction + cross-meeting intelligence
+│   ├── storage_cloudinary.py   # Signed uploads, playback, trimmed clips, deletion
+│   └── vector_store.py         # Supabase pgvector embeddings/search
+├── web/                        # Next.js 16 B2B dashboard + B2B2C client portal
+│   ├── src/app/                # App Router: /dashboard, /share/[token], /sign-in, /sign-up
+│   ├── src/components/         # Dashboard panels, upload dropzone, waveform player
+│   └── src/lib/                # API client, shared types, playback, Clerk hooks
+├── tests/
+│   └── test_api.py             # pytest: API, worker, webhooks, ingestion, org isolation
+├── requirements.txt
+└── README.md
+```
 
 ---
 
@@ -164,16 +205,24 @@ pip install -r requirements.txt
 ```
 
 ### 4. Configure Environment Variables
-Create a `.env` file in the root directory:
+
+Copy the provided examples, then fill in real values:
+
+```bash
+cp .env.example .env                  # FastAPI + ARQ worker
+cp web/.env.example web/.env.local    # Next.js
+```
+
+**Root `.env` (backend + worker):**
 ```env
 # Speech-to-text (required)
 DEEPGRAM_API_KEY=your_deepgram_api_key_here
 DEEPGRAM_MODEL=nova-3
 
-# Supabase PostgreSQL + pgvector (required for multi-tenant persistence)
+# Supabase PostgreSQL + pgvector (required)
 DATABASE_URL=postgresql://postgres.<project>:<password>@<host>:5432/postgres
 
-# Clerk B2B auth (required in production; DEV_BYPASS_AUTH=true for local dev)
+# Clerk B2B auth (set DEV_BYPASS_AUTH=false in production)
 CLERK_JWKS_URL=https://<your-clerk-domain>/.well-known/jwks.json
 DEV_BYPASS_AUTH=true
 DEV_DEFAULT_ORG_ID=org_dev_default
@@ -187,67 +236,66 @@ CLOUDINARY_API_SECRET=your_api_secret
 # Upstash Redis + ARQ worker queue (required for async processing)
 UPSTASH_REDIS_URL=rediss://default:<password>@<host>:6379
 
-# Set to true only for local debugging without a worker (blocks the request)
-SYNC_PROCESSING=false
-
-# Optional: Add an LLM key for enhanced action-item extraction (Gemini / Groq / OpenAI)
+# Optional LLM provider for richer extraction (Gemini / Groq / OpenAI)
 # GEMINI_API_KEY=your_gemini_key_here
 # GROQ_API_KEY=your_groq_key_here
 
-# Backend settings
-BACKEND_HOST=127.0.0.1
-BACKEND_PORT=8000
-BACKEND_API_URL=http://127.0.0.1:8000
+# Set true only for local debugging without a worker (blocks the request)
+SYNC_PROCESSING=false
 ```
 
-> The API applies `backend/schema.sql` idempotently at startup, adding `status`, `error_message`, `audio_public_id`, the `idx_notes_org_status` index, and all RLS policies.
+**`web/.env.local` (Next.js):**
+```env
+NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_your_publishable_key
+CLERK_SECRET_KEY=sk_test_your_secret_key
+NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
+NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
+NEXT_PUBLIC_BACKEND_API_URL=http://127.0.0.1:8000
+```
 
-### 5. Launch the API, worker, and Studio
-Run the three processes in separate terminals:
+> At startup the API applies `backend/schema.sql` idempotently, creating/upgrading `notes`, `commitments`, `intelligence_alerts`, `share_links`, `org_settings` (retention + Slack/custom webhooks), the pgvector tables, and all RLS policies.
+
+### 5. Launch the API, worker, and Next.js app
+Install web dependencies once, then run all three processes in separate terminals:
 
 ```bash
-# Terminal 1 — FastAPI (signed uploads + 202 enqueue + status polling)
+# Terminal 1 — FastAPI: signed uploads, 202 enqueue, status polling, shares & settings
 uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 
-# Terminal 2 — ARQ worker (Deepgram + AI + pgvector + contradictions)
+# Terminal 2 — ARQ worker: Deepgram + AI + pgvector + contradictions + webhooks + retention
 arq backend.worker.WorkerSettings
 
-# Terminal 3 — Streamlit client
-python -m streamlit run frontend/app.py
+# Terminal 3 — Next.js 16 dashboard + B2B2C client portal
+cd web
+npm install
+npm run dev
 ```
 
-Open **[http://localhost:8501](http://localhost:8501)** in your browser!
+Open **[http://localhost:3000](http://localhost:3000)** for the B2B command center. Clerk protects `/dashboard`; `/share/[token]` is a public, tokenized client portal. Set `DEV_BYPASS_AUTH=false` with real Clerk keys to exercise `org:admin` vs `org:member` RBAC locally.
 
-If `UPSTASH_REDIS_URL` is unset, `POST /api/audio/process` automatically falls back to inline processing (and logs the failure), so the app remains usable for local demos.
+If `UPSTASH_REDIS_URL` is unreachable, `POST /api/audio/process` and `POST /api/meetings/ingest-url` automatically fall back to inline processing (and log the failure), so the app remains usable for local demos.
 
 ---
 
-## ☁️ Deployment on Streamlit Community Cloud
+## ☁️ Deployment
 
-1. Fork or push this repository to GitHub.
-2. Sign in to **[share.streamlit.io](https://share.streamlit.io)**.
-3. Click **New app** and select:
-   - **Repository**: `ruksana-ux/voice-notes-ai`
-   - **Branch**: `main`
-   - **Main file path**: `frontend/app.py`
-4. In **Advanced Settings** &rarr; **Secrets**, paste:
-   ```toml
-   DEEPGRAM_API_KEY = "your_deepgram_api_key"
-   DEEPGRAM_MODEL = "nova-3"
-   DATABASE_URL = "postgresql://..."
-   CLERK_JWKS_URL = "https://<your-clerk-domain>/.well-known/jwks.json"
-   DEV_BYPASS_AUTH = "false"
-   CLOUDINARY_CLOUD_NAME = "your_cloud_name"
-   CLOUDINARY_API_KEY = "your_api_key"
-   CLOUDINARY_API_SECRET = "your_api_secret"
-   UPSTASH_REDIS_URL = "rediss://default:<password>@<host>:6379"
-   BACKEND_API_URL = "https://<your-fastapi-service>"
-   SYNC_PROCESSING = "false"
-   # Optional LLM provider
-   # GEMINI_API_KEY = "your_gemini_api_key"
-   ```
-5. Deploy the FastAPI service and the ARQ worker to any always-on container host (Render, Railway, Fly.io, or Docker), using the same environment variables. The Streamlit app talks to `BACKEND_API_URL`.
-6. Click **Deploy!** 🚀
+The Phase 3 stack runs as three deployables backed by managed services:
+
+| Component | Recommended host | Notes |
+| :--- | :--- | :--- |
+| `web/` (Next.js 16) | Vercel | Set `NEXT_PUBLIC_*` + `CLERK_SECRET_KEY`; point `NEXT_PUBLIC_BACKEND_API_URL` at the API |
+| `backend/` API | Render / Railway / Fly.io / Docker | Run `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
+| ARQ worker | Same host family as the API | Run `arq backend.worker.WorkerSettings` as a separate worker process |
+| Postgres + pgvector | Supabase | Apply `backend/schema.sql` on boot; RLS enforces `org_id` isolation |
+| Redis queue | Upstash | Use the `rediss://` TLS URL |
+| Audio | Cloudinary | Signed direct uploads + transformation-based trimmed clips |
+
+1. Push the repository to GitHub.
+2. Create the Supabase project, enable `pgvector`, and set `DATABASE_URL`.
+3. Create the Upstash Redis database and set `UPSTASH_REDIS_URL`.
+4. Configure Cloudinary and Clerk B2B Organizations, then set the backend and `web/` env vars from the examples above.
+5. Deploy `web/` to Vercel and the API + worker to your container host.
+6. Set `DEV_BYPASS_AUTH=false` and `SYNC_PROCESSING=false` in production.
 
 > **Worker command:** `arq backend.worker.WorkerSettings`
 

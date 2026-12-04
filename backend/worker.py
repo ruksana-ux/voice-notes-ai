@@ -14,12 +14,15 @@ Run with:
 """
 
 import asyncio
+import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from arq import create_pool, cron
 from arq.connections import ArqRedis, RedisSettings
+
+logger = logging.getLogger(__name__)
 
 try:
     from .ai_service import analyze_transcript, detect_cross_meeting_intelligence
@@ -138,6 +141,81 @@ async def _fetch_audio_bytes(
     raise FileNotFoundError("Audio asset could not be resolved from Cloudinary or local storage.")
 
 
+def _build_webhook_payload(
+    note_id: str,
+    org_id: str,
+    title: str,
+    summary: str,
+    commitments: List[Dict[str, Any]],
+    alerts: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Structured meeting-ready payload; also Slack-compatible via `text`."""
+    verified_commitments = [
+        c for c in (commitments or []) if isinstance(c, dict) and c.get("verified")
+    ]
+    return {
+        "event": "meeting.ready",
+        "note_id": str(note_id),
+        "org_id": str(org_id),
+        "title": title,
+        "summary": summary or "",
+        "commitments": commitments or [],
+        "verified_commitments": verified_commitments,
+        "alerts": alerts or [],
+        # Slack incoming webhooks render this field; custom endpoints can ignore it.
+        "text": f"Meeting ready: {title}",
+    }
+
+
+async def _dispatch_org_webhooks(
+    org_id: str,
+    note_id: str,
+    title: str,
+    summary: str,
+    commitments: List[Dict[str, Any]],
+    alerts: List[Dict[str, Any]],
+) -> None:
+    """
+    Posts a meeting-ready summary to the org's Slack/custom webhooks.
+
+    Webhook delivery is strictly best-effort: any configuration, network, or
+    non-2xx response is logged and swallowed so the meeting job still succeeds.
+    """
+    try:
+        settings = await get_org_settings_async(org_id=org_id)
+    except Exception as exc:
+        logger.warning("Could not load webhook settings for org %s: %s", org_id, exc)
+        return
+
+    urls: List[str] = []
+    for key in ("slack_webhook_url", "custom_webhook_url"):
+        url = (settings.get(key) or "").strip()
+        if url:
+            urls.append(url)
+    if not urls:
+        return
+
+    payload = _build_webhook_payload(
+        note_id, org_id, title, summary, commitments, alerts
+    )
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for url in urls:
+                try:
+                    response = await client.post(url, json=payload)
+                    response.raise_for_status()
+                except Exception as exc:
+                    logger.warning(
+                        "Webhook delivery failed for org %s (%s): %s",
+                        org_id,
+                        url.split("?")[0],
+                        exc,
+                    )
+    except Exception as exc:
+        # Client construction should never fail the job either.
+        logger.warning("Webhook dispatcher error for org %s: %s", org_id, exc)
+
+
 async def process_meeting_audio(
     ctx: Optional[Dict[str, Any]],
     note_id: str,
@@ -239,6 +317,7 @@ async def process_meeting_audio(
             user_id=user_id,
         )
 
+        alerts: List[Dict[str, Any]] = []
         try:
             all_org_commitments = await get_commitments_async(org_id=org_id)
             historical = [c for c in all_org_commitments if c.get("note_id") != note_id]
@@ -266,6 +345,21 @@ async def process_meeting_audio(
             audio_public_id=public_id,
             audio_path="",
         )
+
+        # Outgoing integrations run after the note is durably `ready` and are
+        # fully failure-isolated so a bad webhook can never fail the job.
+        try:
+            await _dispatch_org_webhooks(
+                org_id,
+                note_id,
+                title,
+                summary,
+                items,
+                alerts,
+            )
+        except Exception as exc:
+            logger.warning("Webhook dispatch wrapper error for org %s: %s", org_id, exc)
+
         return {
             "note_id": note_id,
             "org_id": org_id,

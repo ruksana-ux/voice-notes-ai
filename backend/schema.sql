@@ -177,11 +177,16 @@ CREATE TABLE IF NOT EXISTS org_settings (
     org_id TEXT PRIMARY KEY,
     retention_days INTEGER DEFAULT 30,
     zero_data_retention BOOLEAN DEFAULT TRUE,
+    slack_webhook_url TEXT,
+    custom_webhook_url TEXT,
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS retention_days INTEGER DEFAULT 30;
 ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS zero_data_retention BOOLEAN DEFAULT TRUE;
+-- Phase 3C: outgoing Slack/custom webhook destinations for meeting summaries.
+ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS slack_webhook_url TEXT;
+ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS custom_webhook_url TEXT;
 ALTER TABLE org_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 UPDATE org_settings SET retention_days = 30 WHERE retention_days IS NULL;
 UPDATE org_settings SET zero_data_retention = TRUE WHERE zero_data_retention IS NULL;

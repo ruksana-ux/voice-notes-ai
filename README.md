@@ -53,6 +53,8 @@
 - 📦 **100MB Audio Limit & Zero-Orphan Storage**: Accommodates 30–60+ minute meetings; deleting a note purges the Supabase row, commitments, intelligence alerts, pgvector embeddings, and the Cloudinary audio object via `uploader.destroy(..., resource_type="video")`.
 - 🗑️ **Two-Tier Delete & Discard Safety**: Discard bad recordings before saving, or delete indexed notes from Supabase, pgvector, and Cloudinary with one click.
 - 🔐 **Multi-Tenant B2B Isolation**: Every query, vector search, signed upload, and background job is scoped to the Clerk `org_id`; cross-org reads and deletes return `404`.
+- 🔔 **Slack & Custom Webhooks**: Admins can configure a Slack incoming-webhook URL and/or a custom HTTPS endpoint in **Org Settings**. When a meeting reaches `ready`, the worker POSTs a formatted JSON summary, commitments, and contradiction alerts with a 10s timeout; delivery failures are logged and never fail the meeting job.
+- 📅 **Calendar & Meeting-Bot Audio Ingestion**: `POST /api/meetings/ingest-url` accepts an authenticated `{ meeting_url, title?, calendar_event_id? }`, validates the `http(s)` URL, creates an org-scoped pending note, and enqueues the same ARQ pipeline (with inline fallback) for calendar recordings and meeting-bot audio.
 - 📥 **Formatted Exports**: Export notes, summaries, and action checklists into structured `.txt` files anytime.
 
 ---

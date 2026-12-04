@@ -78,3 +78,8 @@ logs/
 # Additional virtual environments and generated data
 venv312/
 data/
+
+# The Python packaging rule (`lib/`) above also matches the Next.js source
+# library. Keep the frontend's shared library tracked so a fresh clone builds.
+!web/src/lib/
+!web/src/lib/**

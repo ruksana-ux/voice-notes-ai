@@ -11,6 +11,8 @@ export function OrgSettingsPanel({ isAdmin }: { isAdmin: boolean }) {
   const [settings, setSettings] = useState<OrgSettings | null>(null);
   const [retentionDays, setRetentionDays] = useState(30);
   const [zeroDataRetention, setZeroDataRetention] = useState(true);
+  const [slackWebhookUrl, setSlackWebhookUrl] = useState("");
+  const [customWebhookUrl, setCustomWebhookUrl] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,6 +28,8 @@ export function OrgSettingsPanel({ isAdmin }: { isAdmin: boolean }) {
         setSettings(response);
         setRetentionDays(response.retention_days ?? 30);
         setZeroDataRetention(Boolean(response.zero_data_retention));
+        setSlackWebhookUrl(response.slack_webhook_url ?? "");
+        setCustomWebhookUrl(response.custom_webhook_url ?? "");
         setError(null);
       })
       .catch((loadError) => {
@@ -63,10 +67,14 @@ export function OrgSettingsPanel({ isAdmin }: { isAdmin: boolean }) {
       const updated = await api.updateOrgSettings({
         retention_days: retentionDays,
         zero_data_retention: zeroDataRetention,
+        slack_webhook_url: slackWebhookUrl.trim(),
+        custom_webhook_url: customWebhookUrl.trim(),
       });
       setSettings(updated);
       setRetentionDays(updated.retention_days ?? retentionDays);
       setZeroDataRetention(Boolean(updated.zero_data_retention));
+      setSlackWebhookUrl(updated.slack_webhook_url ?? "");
+      setCustomWebhookUrl(updated.custom_webhook_url ?? "");
       setSaved(true);
     } catch (saveError) {
       setError(apiErrorMessage(saveError));
@@ -146,6 +154,55 @@ export function OrgSettingsPanel({ isAdmin }: { isAdmin: boolean }) {
                 </span>
               </span>
             </label>
+
+            <div className="space-y-4 border-t border-slate-800/80 pt-4">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                  Outgoing integrations
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  When a meeting finishes processing, we POST a JSON summary,
+                  commitments, and contradiction alerts to these URLs. Leave a
+                  field blank to disable it.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="slack-webhook-url"
+                  className="text-xs font-medium uppercase tracking-wide text-slate-400"
+                >
+                  Slack webhook URL
+                </label>
+                <input
+                  id="slack-webhook-url"
+                  type="url"
+                  inputMode="url"
+                  placeholder="https://hooks.slack.com/services/…"
+                  value={slackWebhookUrl}
+                  onChange={(event) => setSlackWebhookUrl(event.target.value)}
+                  className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-slate-200 outline-none placeholder:text-slate-600 focus:border-indigo-400"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="custom-webhook-url"
+                  className="text-xs font-medium uppercase tracking-wide text-slate-400"
+                >
+                  Custom webhook URL
+                </label>
+                <input
+                  id="custom-webhook-url"
+                  type="url"
+                  inputMode="url"
+                  placeholder="https://example.com/hooks/meetings"
+                  value={customWebhookUrl}
+                  onChange={(event) => setCustomWebhookUrl(event.target.value)}
+                  className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-slate-200 outline-none placeholder:text-slate-600 focus:border-indigo-400"
+                />
+              </div>
+            </div>
 
             {error ? (
               <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">

@@ -905,6 +905,8 @@ def _hydrate_org_settings(row: Optional[Dict[str, Any]], org_id: str) -> Dict[st
             "org_id": str(org_id),
             "retention_days": 30,
             "zero_data_retention": True,
+            "slack_webhook_url": None,
+            "custom_webhook_url": None,
             "updated_at": None,
         }
     d = dict(row)
@@ -916,6 +918,10 @@ def _hydrate_org_settings(row: Optional[Dict[str, Any]], org_id: str) -> Dict[st
         d["zero_data_retention"] = True
     else:
         d["zero_data_retention"] = bool(d["zero_data_retention"])
+    # Empty strings are treated as "not configured" so callers can rely on
+    # a simple truthiness check before dispatching webhooks.
+    d["slack_webhook_url"] = d.get("slack_webhook_url") or None
+    d["custom_webhook_url"] = d.get("custom_webhook_url") or None
     d["updated_at"] = _isoformat(d.get("updated_at"))
     d["org_id"] = str(d.get("org_id") or org_id)
     return d
@@ -1160,6 +1166,8 @@ async def upsert_org_settings_async(
     org_id: str = DEFAULT_ORG_ID,
     retention_days: Optional[int] = None,
     zero_data_retention: Optional[bool] = None,
+    slack_webhook_url: Optional[str] = None,
+    custom_webhook_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     session_factory = _get_session_factory()
     async with session_factory() as session:
@@ -1168,12 +1176,22 @@ async def upsert_org_settings_async(
             res = await session.execute(
                 text("""
                     INSERT INTO org_settings
-                        (org_id, retention_days, zero_data_retention, updated_at)
+                        (org_id, retention_days, zero_data_retention,
+                         slack_webhook_url, custom_webhook_url, updated_at)
                     VALUES
-                        (:org_id, COALESCE(:retention_days, 30), COALESCE(:zero_data_retention, TRUE), NOW())
+                        (:org_id, COALESCE(:retention_days, 30), COALESCE(:zero_data_retention, TRUE),
+                         NULLIF(:slack_webhook_url, ''), NULLIF(:custom_webhook_url, ''), NOW())
                     ON CONFLICT (org_id) DO UPDATE SET
                         retention_days = COALESCE(:retention_days, org_settings.retention_days),
                         zero_data_retention = COALESCE(:zero_data_retention, org_settings.zero_data_retention),
+                        slack_webhook_url = CASE
+                            WHEN :slack_webhook_url IS NULL THEN org_settings.slack_webhook_url
+                            ELSE NULLIF(:slack_webhook_url, '')
+                        END,
+                        custom_webhook_url = CASE
+                            WHEN :custom_webhook_url IS NULL THEN org_settings.custom_webhook_url
+                            ELSE NULLIF(:custom_webhook_url, '')
+                        END,
                         updated_at = NOW()
                     RETURNING *
                 """),
@@ -1181,6 +1199,8 @@ async def upsert_org_settings_async(
                     "org_id": str(org_id),
                     "retention_days": int(retention_days) if retention_days is not None else None,
                     "zero_data_retention": bool(zero_data_retention) if zero_data_retention is not None else None,
+                    "slack_webhook_url": slack_webhook_url.strip() if isinstance(slack_webhook_url, str) else slack_webhook_url,
+                    "custom_webhook_url": custom_webhook_url.strip() if isinstance(custom_webhook_url, str) else custom_webhook_url,
                 },
             )
             row = res.mappings().first()
@@ -1191,12 +1211,16 @@ def upsert_org_settings(
     org_id: str = DEFAULT_ORG_ID,
     retention_days: Optional[int] = None,
     zero_data_retention: Optional[bool] = None,
+    slack_webhook_url: Optional[str] = None,
+    custom_webhook_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     return _run_sync(
         upsert_org_settings_async(
             org_id=org_id,
             retention_days=retention_days,
             zero_data_retention=zero_data_retention,
+            slack_webhook_url=slack_webhook_url,
+            custom_webhook_url=custom_webhook_url,
         )
     )
 

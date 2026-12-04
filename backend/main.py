@@ -500,6 +500,111 @@ async def process_audio(
     )
 
 
+# 4d. Calendar / meeting-bot audio URL ingestion (202 Accepted)
+class IngestMeetingUrlRequest(BaseModel):
+    meeting_url: str
+    title: Optional[str] = None
+    calendar_event_id: Optional[str] = None
+
+
+@app.post("/meetings/ingest-url")
+@app.post("/api/meetings/ingest-url")
+async def ingest_meeting_url(
+    req: IngestMeetingUrlRequest,
+    tenant: Tuple[str, str] = Depends(get_current_tenant),
+):
+    """
+    Accepts a pre-recorded meeting audio URL from a calendar integration or
+    meeting bot, creates a tenant-scoped pending note, and enqueues the same
+    processing pipeline used by uploaded audio.
+    """
+    org_id, user_id = tenant
+    meeting_url = (req.meeting_url or "").strip()
+    if not (meeting_url.startswith("http://") or meeting_url.startswith("https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="meeting_url must start with http:// or https://.",
+        )
+
+    note_id = str(uuid4())
+    title = (req.title or "Calendar Meeting").strip() or "Calendar Meeting"
+
+    await create_pending_note_async(
+        note_id=note_id,
+        org_id=org_id,
+        user_id=user_id,
+        title=title,
+        status="processing",
+        audio_public_id="",
+        audio_path="",
+    )
+
+    # External audio lives behind meeting_url; there is no Cloudinary public id.
+    if SYNC_PROCESSING:
+        try:
+            result = await process_meeting_audio(
+                {}, note_id, org_id, user_id, "", meeting_url
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": result.get("status", "ready"),
+                    "org_id": org_id,
+                    "mode": "sync",
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": "failed",
+                    "org_id": org_id,
+                    "error": str(exc)[:500],
+                    "mode": "sync",
+                },
+            )
+
+    try:
+        await enqueue_meeting_processing(note_id, org_id, user_id, "", meeting_url)
+    except Exception as exc:
+        # If Redis is temporarily unavailable, process inline rather than losing the note.
+        try:
+            result = await process_meeting_audio(
+                {}, note_id, org_id, user_id, "", meeting_url
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "note_id": note_id,
+                    "status": result.get("status", "ready"),
+                    "org_id": org_id,
+                    "mode": "inline_fallback",
+                },
+            )
+        except Exception:
+            await update_note_status_async(
+                note_id,
+                org_id=org_id,
+                status="failed",
+                error_message=f"Queue unavailable: {exc}",
+                audio_public_id="",
+            )
+            raise HTTPException(status_code=503, detail="Audio processing queue is unavailable.")
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "note_id": note_id,
+            "status": "processing",
+            "org_id": org_id,
+            "mode": "async",
+            "calendar_event_id": req.calendar_event_id,
+        },
+    )
+
+
 @app.get("/notes/{note_id}/status")
 @app.get("/api/notes/{note_id}/status")
 async def note_processing_status(
@@ -963,6 +1068,21 @@ async def get_public_shared_note(token: str):
 class OrgSettingsRequest(BaseModel):
     retention_days: Optional[int] = None
     zero_data_retention: Optional[bool] = None
+    slack_webhook_url: Optional[str] = None
+    custom_webhook_url: Optional[str] = None
+
+
+def _validate_webhook_url(value: Optional[str], field_name: str) -> None:
+    if value is None:
+        return
+    candidate = value.strip()
+    if candidate and not (
+        candidate.startswith("http://") or candidate.startswith("https://")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} must start with http:// or https://.",
+        )
 
 
 @app.get("/org/settings")
@@ -970,7 +1090,7 @@ class OrgSettingsRequest(BaseModel):
 async def read_org_settings(
     context: TenantContext = Depends(require_org_admin),
 ):
-    """Returns the organization's retention and zero-data-retention policy."""
+    """Returns the organization's retention, privacy and webhook settings."""
     return await get_org_settings_async(org_id=context.org_id)
 
 
@@ -980,11 +1100,15 @@ async def write_org_settings(
     req: OrgSettingsRequest,
     context: TenantContext = Depends(require_org_admin),
 ):
-    """Updates retention_days and/or zero_data_retention (admin only)."""
+    """Updates retention, privacy and webhook destinations (admin only)."""
     if req.retention_days is not None and req.retention_days < 1:
         raise HTTPException(status_code=400, detail="retention_days must be at least 1.")
+    _validate_webhook_url(req.slack_webhook_url, "slack_webhook_url")
+    _validate_webhook_url(req.custom_webhook_url, "custom_webhook_url")
     return await upsert_org_settings_async(
         org_id=context.org_id,
         retention_days=req.retention_days,
         zero_data_retention=req.zero_data_retention,
+        slack_webhook_url=req.slack_webhook_url,
+        custom_webhook_url=req.custom_webhook_url,
     )

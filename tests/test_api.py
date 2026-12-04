@@ -334,24 +334,33 @@ if not _USE_LIVE_SUPABASE:
                 "org_id": org_id,
                 "retention_days": 30,
                 "zero_data_retention": True,
+                "slack_webhook_url": None,
+                "custom_webhook_url": None,
                 "updated_at": None,
             }
         return dict(record)
 
     async def _mem_upsert_org_settings_async(
-        org_id="org_dev_default", retention_days=None, zero_data_retention=None
+        org_id="org_dev_default", retention_days=None, zero_data_retention=None,
+        slack_webhook_url=None, custom_webhook_url=None,
     ):
         from datetime import datetime, timezone
         record = _MEM_ORG_SETTINGS.get(org_id) or {
             "org_id": org_id,
             "retention_days": 30,
             "zero_data_retention": True,
+            "slack_webhook_url": None,
+            "custom_webhook_url": None,
             "updated_at": None,
         }
         if retention_days is not None:
             record["retention_days"] = int(retention_days)
         if zero_data_retention is not None:
             record["zero_data_retention"] = bool(zero_data_retention)
+        if slack_webhook_url is not None:
+            record["slack_webhook_url"] = slack_webhook_url.strip() or None
+        if custom_webhook_url is not None:
+            record["custom_webhook_url"] = custom_webhook_url.strip() or None
         record["updated_at"] = datetime.now(timezone.utc).isoformat()
         _MEM_ORG_SETTINGS[org_id] = record
         return dict(record)
@@ -1534,18 +1543,32 @@ def test_org_settings_get_and_update():
 
         updated = client.put(
             "/api/org/settings",
-            json={"retention_days": 7, "zero_data_retention": False},
+            json={
+                "retention_days": 7,
+                "zero_data_retention": False,
+                "slack_webhook_url": "https://hooks.slack.com/services/test",
+                "custom_webhook_url": "https://example.com/hooks/meetings",
+            },
         )
         assert updated.status_code == 200
         assert updated.json()["retention_days"] == 7
         assert updated.json()["zero_data_retention"] is False
+        assert updated.json()["slack_webhook_url"] == "https://hooks.slack.com/services/test"
+        assert updated.json()["custom_webhook_url"] == "https://example.com/hooks/meetings"
 
         fetched = client.get("/api/org/settings").json()
         assert fetched["retention_days"] == 7
         assert fetched["zero_data_retention"] is False
+        assert fetched["slack_webhook_url"] == "https://hooks.slack.com/services/test"
+        assert fetched["custom_webhook_url"] == "https://example.com/hooks/meetings"
 
         invalid = client.put("/api/org/settings", json={"retention_days": 0})
         assert invalid.status_code == 400
+
+        invalid_webhook = client.put(
+            "/api/org/settings", json={"slack_webhook_url": "not-a-url"}
+        )
+        assert invalid_webhook.status_code == 400
     finally:
         app.dependency_overrides.pop(get_current_tenant, None)
 
@@ -1651,3 +1674,245 @@ def test_cleanup_expired_audio_respects_retention_and_active_share():
     delete_audio.assert_called_once_with("vocalis/org-1/old-note")
     clear_audio.assert_awaited_once_with("old-note", org_id="org-1")
     assert WorkerSettings.cron_jobs
+
+
+# ---------------------------------------------------------------------------
+# Phase 3C: outgoing webhooks + meeting URL ingestion
+# ---------------------------------------------------------------------------
+class _FakeWebhookResponse:
+    def __init__(self, status_code: int = 200):
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _FakeWebhookClient:
+    def __init__(self, status_code: int = 200):
+        self.status_code = status_code
+        self.posts: list[dict] = []
+        _FakeWebhookClient.last = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def post(self, url, json=None):
+        self.posts.append({"url": url, "json": json})
+        return _FakeWebhookResponse(self.status_code)
+
+
+def _run_worker_with_webhooks(status_code: int = 200):
+    """Runs process_meeting_audio with deterministic stubs and webhook capture."""
+    from backend.worker import process_meeting_audio
+
+    transcription = {
+        "transcript": "Alice will ship the release tomorrow.",
+        "deepgram_summary": "Release planning.",
+        "utterances": [
+            {
+                "speaker": "Speaker 1",
+                "start": 0.0,
+                "end": 2.0,
+                "text": "Alice will ship the release tomorrow.",
+            }
+        ],
+    }
+    analysis = {
+        "summary": "Release planning.",
+        "commitments": [
+            {
+                "owner": "Alice",
+                "commitment_text": "Ship the release tomorrow.",
+                "verified": True,
+            }
+        ],
+        "fulfilled_commitment_ids": [],
+    }
+    alerts = [
+        {
+            "type": "contradiction",
+            "message": "Deadline moved from Monday to Tuesday.",
+        }
+    ]
+    fake_client = _FakeWebhookClient(status_code=status_code)
+
+    with patch(
+        "backend.worker.get_note_status_async",
+        AsyncMock(
+            return_value={
+                "id": "note-webhook",
+                "org_id": "org-webhook",
+                "title": "Release Sync",
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+    ), patch("backend.worker.update_note_status_async", AsyncMock(return_value=True)), patch(
+        "backend.worker._fetch_audio_bytes",
+        AsyncMock(return_value=(b"audio-bytes", "audio/wav")),
+    ), patch(
+        "backend.worker.get_org_settings_async",
+        AsyncMock(
+            return_value={
+                "org_id": "org-webhook",
+                "retention_days": 30,
+                "zero_data_retention": True,
+                "slack_webhook_url": "https://hooks.slack.com/services/test",
+                "custom_webhook_url": "https://example.com/hooks/meetings",
+            }
+        ),
+    ), patch(
+        "backend.worker.transcribe_audio", MagicMock(return_value=transcription)
+    ), patch(
+        "backend.worker.get_pending_commitments_async", AsyncMock(return_value=[])
+    ), patch(
+        "backend.worker.analyze_transcript", return_value=analysis
+    ), patch(
+        "backend.worker.save_note_async", AsyncMock(return_value=None)
+    ), patch(
+        "backend.worker.add_note_to_vector_db_async", AsyncMock(return_value=None)
+    ), patch(
+        "backend.worker.get_commitments_async", AsyncMock(return_value=[])
+    ), patch(
+        "backend.worker.detect_cross_meeting_intelligence", return_value=alerts
+    ), patch(
+        "backend.worker.save_intelligence_alerts_async", AsyncMock(return_value=None)
+    ), patch(
+        "backend.worker.httpx.AsyncClient",
+        lambda *args, **kwargs: fake_client,
+    ):
+        result = asyncio.run(
+            process_meeting_audio(
+                {},
+                "note-webhook",
+                "org-webhook",
+                "user-webhook",
+                "vocalis/org-webhook/note-webhook",
+                "https://res.cloudinary.com/test/audio.wav",
+            )
+        )
+    return result, fake_client
+
+
+# 31. Worker POSTs a formatted summary/commitments/alerts to Slack + custom webhooks
+def test_worker_dispatches_slack_and_custom_webhooks_on_ready():
+    result, fake_client = _run_worker_with_webhooks(status_code=200)
+
+    assert result["status"] == "ready"
+    posted_urls = {post["url"] for post in fake_client.posts}
+    assert "https://hooks.slack.com/services/test" in posted_urls
+    assert "https://example.com/hooks/meetings" in posted_urls
+
+    payload = fake_client.posts[0]["json"]
+    assert payload["event"] == "meeting.ready"
+    assert payload["note_id"] == "note-webhook"
+    assert payload["org_id"] == "org-webhook"
+    assert payload["summary"] == "Release planning."
+    assert payload["commitments"][0]["commitment_text"] == "Ship the release tomorrow."
+    assert payload["verified_commitments"][0]["owner"] == "Alice"
+    assert payload["alerts"][0]["type"] == "contradiction"
+    assert "text" in payload
+
+
+# 32. A webhook returning 500 is logged and never fails the meeting job
+def test_worker_webhook_failure_is_graceful():
+    result, fake_client = _run_worker_with_webhooks(status_code=500)
+
+    assert result["status"] == "ready"
+    # Both configured destinations were attempted despite the failures.
+    assert len(fake_client.posts) == 2
+
+
+# 33. Meeting URL ingestion returns 202, scopes the note to org_id, validates URLs
+def test_meeting_url_ingest_returns_202_and_is_org_scoped():
+    org_id = f"org_ingest_{uuid4().hex[:8]}"
+
+    async def _tenant():
+        return org_id, "user_ingest"
+
+    enqueue = AsyncMock(return_value=True)
+    app.dependency_overrides[get_current_tenant] = _tenant
+    note_id = None
+    try:
+        with patch("backend.main.enqueue_meeting_processing", enqueue), patch(
+            "backend.main.SYNC_PROCESSING", False
+        ):
+            response = client.post(
+                "/api/meetings/ingest-url",
+                json={
+                    "meeting_url": "https://meetings.example.com/recordings/abc.wav",
+                    "title": "Calendar Sync",
+                    "calendar_event_id": "evt_123",
+                },
+            )
+
+        assert response.status_code == 202
+        body = response.json()
+        assert body["status"] == "processing"
+        assert body["org_id"] == org_id
+        assert body["calendar_event_id"] == "evt_123"
+        note_id = body["note_id"]
+        enqueue.assert_awaited_once()
+        args = enqueue.await_args.args
+        assert args[0] == note_id
+        assert args[1] == org_id
+        assert args[4] == "https://meetings.example.com/recordings/abc.wav"
+
+        status_res = client.get(f"/api/notes/{note_id}/status")
+        assert status_res.status_code == 200
+        assert status_res.json()["status"] == "processing"
+
+        # A different organization cannot read the ingested note.
+        other_org = f"org_other_{uuid4().hex[:8]}"
+
+        async def _other_tenant():
+            return other_org, "user_other"
+
+        app.dependency_overrides[get_current_tenant] = _other_tenant
+        assert client.get(f"/api/notes/{note_id}/status").status_code == 404
+
+        invalid = client.post(
+            "/api/meetings/ingest-url", json={"meeting_url": "ftp://nope.example.com/a.wav"}
+        )
+        assert invalid.status_code == 400
+    finally:
+        app.dependency_overrides.pop(get_current_tenant, None)
+        if note_id:
+            _delete_note(note_id)
+
+
+# 34. Meeting URL ingestion runs inline when the queue is unavailable
+def test_meeting_url_ingest_inline_fallback():
+    org_id = f"org_ingest_fb_{uuid4().hex[:8]}"
+
+    async def _tenant():
+        return org_id, "user_ingest_fb"
+
+    note_id = None
+    app.dependency_overrides[get_current_tenant] = _tenant
+    try:
+        with patch(
+            "backend.main.enqueue_meeting_processing",
+            AsyncMock(side_effect=RuntimeError("redis down")),
+        ), patch(
+            "backend.main.process_meeting_audio",
+            AsyncMock(return_value={"status": "ready"}),
+        ), patch("backend.main.SYNC_PROCESSING", False):
+            response = client.post(
+                "/api/meetings/ingest-url",
+                json={"meeting_url": "https://meetings.example.com/recordings/fb.wav"},
+            )
+
+        assert response.status_code == 202
+        body = response.json()
+        assert body["status"] == "ready"
+        assert body["mode"] == "inline_fallback"
+        note_id = body["note_id"]
+    finally:
+        app.dependency_overrides.pop(get_current_tenant, None)
+        if note_id:
+            _delete_note(note_id)
+

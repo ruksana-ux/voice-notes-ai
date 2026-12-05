@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import type WaveSurfer from "wavesurfer.js";
-import { Pause, Play, RotateCcw, Volume2 } from "lucide-react";
+import { Pause, Play, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import { cn, formatClock } from "@/lib/utils";
 
 export interface WaveformMarker {
@@ -122,11 +122,9 @@ export const WaveformPlayer = forwardRef<WaveformHandle, WaveformPlayerProps>(
           await instance.load(audioUrl);
         } catch (loadError) {
           if (!disposed) {
-            setError(
-              loadError instanceof Error
-                ? loadError.message
-                : "Unable to load audio",
-            );
+            // Older test notes can point at a missing Cloudinary asset. Keep
+            // the raw URL/error out of the UI and show a calm empty state.
+            setError("No audio file attached to this note");
             setLoading(false);
           }
         }
@@ -251,8 +249,11 @@ export const WaveformPlayer = forwardRef<WaveformHandle, WaveformPlayerProps>(
             </div>
           ) : null}
           {error ? (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-rose-300">
-              {error}
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-400">
+                <VolumeX className="h-3 w-3" />
+                No audio file attached to this note
+              </span>
             </div>
           ) : null}
         </div>

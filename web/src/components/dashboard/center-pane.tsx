@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { RefObject } from "react";
 import {
   Archive,
@@ -11,6 +11,7 @@ import {
   Share2,
   Trash2,
   UploadCloud,
+  VolumeX,
   X,
 } from "lucide-react";
 import { apiErrorMessage } from "@/lib/api";
@@ -324,14 +325,18 @@ export function CenterPane({
               Audio archived per privacy policy — the transcript and verified
               decisions remain available.
             </div>
-          ) : activeStatus === "uploading" || activeStatus === "processing" ? (            <div className="flex items-center gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/40 px-4 py-3 text-sm text-slate-400">
+          ) : activeStatus === "uploading" || activeStatus === "processing" ? (
+            <div className="flex items-center gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/40 px-4 py-3 text-sm text-slate-400">
               <Loader2 className="h-4 w-4 animate-spin" />
               Audio is being processed — the waveform will appear when the note is
               ready.
             </div>
           ) : (
-            <div className="rounded-2xl border border-slate-800/80 bg-slate-900/40 px-4 py-3 text-sm text-slate-400">
-              No audio attached to this note.
+            <div className="flex items-center gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/40 px-4 py-3">
+              <VolumeX className="h-4 w-4 text-slate-500" />
+              <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-xs text-slate-300">
+                No audio file attached to this note
+              </span>
             </div>
           )}
 
@@ -380,6 +385,15 @@ function ShareControls({
   const [result, setResult] = useState<ShareLinkResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   const portalUrl = result
     ? `${typeof window !== "undefined" ? window.location.origin : ""}/share/${result.token}`
@@ -443,20 +457,35 @@ function ShareControls({
       </button>
 
       {open ? (
-        <div className="absolute right-0 z-20 mt-2 w-80 rounded-xl border border-slate-700 bg-slate-900 p-3 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-slate-200">
-              B2B2C client link
-            </h3>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="text-slate-500 hover:text-slate-300"
-              aria-label="Close share panel"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Share with client"
+          onClick={() => setOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Share with Client
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  B2B2C client portal
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="text-slate-500 transition hover:text-slate-300"
+                aria-label="Close share dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
 
           <label className="mt-2 flex items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2">
             <input
@@ -541,6 +570,7 @@ function ShareControls({
               {error}
             </p>
           ) : null}
+          </div>
         </div>
       ) : null}
     </div>

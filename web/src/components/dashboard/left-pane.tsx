@@ -15,6 +15,9 @@ import type { NoteSummary } from "@/lib/types";
 import { cn, formatRelative, statusMeta } from "@/lib/utils";
 import type { DashboardTab, NavItem } from "./types";
 
+const DEV_AUTH_BYPASS =
+  process.env.NEXT_PUBLIC_DEV_BYPASS_AUTH === "true";
+
 const NAV_ITEMS: NavItem[] = [
   { id: "meetings", label: "Meetings" },
   { id: "commitments", label: "All Commitments" },
@@ -68,12 +71,25 @@ export function LeftPane({
             </div>
           </div>
         </div>
-        <UserButton />
+        {DEV_AUTH_BYPASS ? (
+          <span className="rounded-md bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-300">
+            DEV
+          </span>
+        ) : (
+          <UserButton />
+        )}
       </div>
 
       <div className="px-3 pb-3">
         <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-1.5">
-          <OrganizationSwitcher />
+          {DEV_AUTH_BYPASS ? (
+            <div className="px-2 py-1 text-xs text-slate-400">
+              Dev workspace ·{" "}
+              {process.env.NEXT_PUBLIC_DEV_ORG_ID || "org_dev_default"}
+            </div>
+          ) : (
+            <OrganizationSwitcher />
+          )}
         </div>
         <div className="mt-2 flex items-center gap-1.5 px-1 text-[10px] text-slate-500">
           {isAdmin ? (

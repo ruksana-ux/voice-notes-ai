@@ -12,6 +12,9 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const DEV_AUTH_BYPASS =
+  process.env.NEXT_PUBLIC_DEV_BYPASS_AUTH === "true";
+
 const features = [
   {
     icon: AudioLines,
@@ -59,7 +62,7 @@ export default function Home() {
         </div>
 
         <nav className="flex items-center gap-3 text-sm">
-          <Show when="signed-in">
+          {DEV_AUTH_BYPASS ? (
             <Link
               href="/dashboard"
               className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 font-medium text-white transition hover:bg-indigo-400"
@@ -67,19 +70,31 @@ export default function Home() {
               Open command center
               <ArrowRight className="h-4 w-4" />
             </Link>
-          </Show>
-          <Show when="signed-out">
-            <SignInButton>
-              <button className="rounded-lg border border-slate-700 px-4 py-2 font-medium text-slate-200 transition hover:border-slate-500 hover:text-white">
-                Sign in
-              </button>
-            </SignInButton>
-            <SignUpButton>
-              <button className="rounded-lg bg-indigo-500 px-4 py-2 font-medium text-white transition hover:bg-indigo-400">
-                Get started
-              </button>
-            </SignUpButton>
-          </Show>
+          ) : (
+            <>
+              <Show when="signed-in">
+                <Link
+                  href="/dashboard"
+                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 font-medium text-white transition hover:bg-indigo-400"
+                >
+                  Open command center
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              </Show>
+              <Show when="signed-out">
+                <SignInButton>
+                  <button className="rounded-lg border border-slate-700 px-4 py-2 font-medium text-slate-200 transition hover:border-slate-500 hover:text-white">
+                    Sign in
+                  </button>
+                </SignInButton>
+                <SignUpButton>
+                  <button className="rounded-lg bg-indigo-500 px-4 py-2 font-medium text-white transition hover:bg-indigo-400">
+                    Get started
+                  </button>
+                </SignUpButton>
+              </Show>
+            </>
+          )}
         </nav>
       </header>
 
@@ -97,7 +112,7 @@ export default function Home() {
             cross-meeting memory — then lets you share only what clients are allowed to see.
           </p>
           <div className="mt-8 flex flex-wrap items-center gap-3">
-            <Show when="signed-in">
+            {DEV_AUTH_BYPASS ? (
               <Link
                 href="/dashboard"
                 className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400"
@@ -105,15 +120,27 @@ export default function Home() {
                 Enter dashboard
                 <ArrowRight className="h-4 w-4" />
               </Link>
-            </Show>
-            <Show when="signed-out">
-              <SignUpButton>
-                <button className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400">
-                  Start free
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </SignUpButton>
-            </Show>
+            ) : (
+              <>
+                <Show when="signed-in">
+                  <Link
+                    href="/dashboard"
+                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400"
+                  >
+                    Enter dashboard
+                    <ArrowRight className="h-4 w-4" />
+                  </Link>
+                </Show>
+                <Show when="signed-out">
+                  <SignUpButton>
+                    <button className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400">
+                      Start free
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                  </SignUpButton>
+                </Show>
+              </>
+            )}
             <span className="text-sm text-slate-500">
               Clerk B2B auth · Organization-scoped by default
             </span>

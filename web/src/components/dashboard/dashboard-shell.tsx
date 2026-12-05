@@ -7,10 +7,9 @@ import {
   useState,
 } from "react";
 import Link from "next/link";
-import { useAuth } from "@clerk/nextjs";
 import { AudioLines, Loader2, X } from "lucide-react";
 import { apiErrorMessage } from "@/lib/api";
-import { useApiClient, useOrgRole } from "@/lib/client";
+import { useApiClient, useAppAuth, useOrgRole } from "@/lib/client";
 import { playAudioAt, stopSharedAudio } from "@/lib/playback";
 import type {
   Commitment,
@@ -28,14 +27,14 @@ import type { DashboardTab } from "./types";
 import type { WaveformHandle } from "./waveform-player";
 
 export function DashboardShell() {
-  const { orgId } = useAuth();
+  const { orgId } = useAppAuth();
   // Re-mount on organization switch so all org-scoped state resets cleanly.
   return <DashboardShellInner key={orgId ?? "personal"} />;
 }
 
 function DashboardShellInner() {
   const api = useApiClient();
-  const { isLoaded, isSignedIn } = useAuth();
+  const { isLoaded, isSignedIn } = useAppAuth();
   const { orgId, orgRole, isAdmin } = useOrgRole();
 
   const [notes, setNotes] = useState<NoteSummary[]>([]);

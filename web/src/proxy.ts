@@ -1,12 +1,28 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import {
+  NextResponse,
+  type NextFetchEvent,
+  type NextRequest,
+} from "next/server";
+
+const DEV_AUTH_BYPASS =
+  process.env.NEXT_PUBLIC_DEV_BYPASS_AUTH === "true";
 
 const isProtectedRoute = createRouteMatcher(["/dashboard(.*)"]);
 
-export default clerkMiddleware(async (auth, request) => {
+const withClerk = clerkMiddleware(async (auth, request) => {
   if (isProtectedRoute(request)) {
     await auth.protect();
   }
 });
+
+export default function proxy(request: NextRequest, event: NextFetchEvent) {
+  // Local development without Clerk keys: let /dashboard render directly.
+  if (DEV_AUTH_BYPASS) {
+    return NextResponse.next();
+  }
+  return withClerk(request, event);
+}
 
 export const config = {
   matcher: [

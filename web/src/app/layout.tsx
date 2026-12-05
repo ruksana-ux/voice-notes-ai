@@ -5,6 +5,9 @@ import "./globals.css";
 
 export const dynamic = "force-dynamic";
 
+const DEV_AUTH_BYPASS =
+  process.env.NEXT_PUBLIC_DEV_BYPASS_AUTH === "true";
+
 const geistSans = Geist({
   variable: "--font-geist-sans",
   subsets: ["latin"],
@@ -22,14 +25,20 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
-  return (
-    <ClerkProvider>
-      <html
-        lang="en"
-        className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
-      >
-        <body className="min-h-full">{children}</body>
-      </html>
-    </ClerkProvider>
+  const shell = (
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+    >
+      <body className="min-h-full">{children}</body>
+    </html>
   );
+
+  // Local development without Clerk keys: the backend still enforces
+  // DEV_BYPASS_AUTH, so the dashboard can render its org-scoped data.
+  if (DEV_AUTH_BYPASS) {
+    return shell;
+  }
+
+  return <ClerkProvider>{shell}</ClerkProvider>;
 }
